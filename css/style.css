@@ -189,6 +189,7 @@ summary { cursor: pointer; font-size: 12px; color: var(--ink-soft); }
 
 footer { text-align: center; margin-top: 8px; }
 footer p { margin: 2px 0; }
+footer a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
 
 /* ---------------------------------------------------------------- start */
 .start {
