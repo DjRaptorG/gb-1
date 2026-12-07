@@ -231,7 +231,7 @@ drums, sweep effects and a POLY pad.
 
 ## License
 
-MIT for now (see `LICENSE`). It may change to match the license of the firmware base the FM-1 port is built on.
+GPL-3.0 (see `LICENSE`), matching the FM-1 firmware platform it will run on: the Felucca platform by Leo Kuroshita (@kurogedelic, Hügelton Instruments) and putchdev's SID-1 / OPN-1, which GB-1's firmware builds on. Copyright (C) 2026 Amy (DjRaptorG) and Rai. Not affiliated with Nintendo or M-VAVE.
 
 Not affiliated with Nintendo. "Game Boy" is a trademark of Nintendo, used here only to describe the hardware
 being emulated.
