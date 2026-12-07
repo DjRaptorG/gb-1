@@ -7,7 +7,7 @@ chip synth, in the spirit of putchdev's OPN-1 and SID-1 firmwares for the M-VAVE
 groovebox. This web version is Phase 1: the sound-design prototype, and later the patch manager, for a GB-1
 firmware on the FM-1.
 
-By Amy (DjRaptorG) for Rai.
+By [Amy (DjRaptorG)](https://github.com/DjRaptorG) for [Rai](https://github.com/tsali).
 
 ## Run it
 
