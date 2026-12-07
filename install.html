@@ -83,7 +83,10 @@
       <h2><span class="num">2</span> FIRMWARE</h2>
       <p class="hint big">Downloaded from this site and checked against the SHA-256 built into this page. No file to pick.</p>
       <dl class="facts">
-        <dt>Package</dt><dd id="pkName">GB-1 0.2, identity FM-1_935</dd>
+        <dt>Version</dt><dd><select id="pkPick" aria-label="Which GB-1 release">
+          <option value="gb1">0.3 (latest: CHAIN and STEP modes, not yet tried on hardware)</option>
+          <option value="gb1prev">0.2 (previous; its recorder tried on hardware)</option></select></dd>
+        <dt>Package</dt><dd id="pkName">GB-1 0.3, identity FM-1_935</dd>
         <dt>SHA-256</dt><dd class="hash" id="pkSha"></dd>
         <dt>Check</dt><dd id="pkState">Downloading...</dd>
       </dl>
@@ -167,7 +170,7 @@
         <li>Get the project: <strong>Code &gt; Download ZIP</strong> on
           <a href="https://github.com/DjRaptorG/gb-1">GitHub</a> and unzip it, or
           <code>git clone https://github.com/DjRaptorG/gb-1.git</code>.</li>
-        <li>The package is in the project as <code>firmware/releases/gb1-0.2.fwsc</code>, and attached to the
+        <li>The package is in the project as <code>firmware/releases/gb1-0.3.fwsc</code>, and attached to the
           <a href="https://github.com/DjRaptorG/gb-1/releases/latest">latest release</a>.</li>
       </ol>
       <p>Close anything else that talks to the FM-1 over MIDI first, including this page and any DAW. On Windows only
@@ -175,15 +178,15 @@
       <p><strong>Windows.</strong> Install Python from <a href="https://www.python.org/downloads/">python.org</a>,
         ticking "Add python.exe to PATH". Open Command Prompt in the project folder and run:</p>
       <pre class="code">py -m pip install mido python-rtmidi
-py tools\fm1_install.py firmware\releases\gb1-0.2.fwsc</pre>
+py tools\fm1_install.py firmware\releases\gb1-0.3.fwsc</pre>
       <p><strong>macOS.</strong> Install Python from <a href="https://www.python.org/downloads/">python.org</a>
         (or <code>brew install python</code>). Open Terminal in the project folder and run:</p>
       <pre class="code">python3 -m venv ~/.venv/fm1
 ~/.venv/fm1/bin/pip install mido python-rtmidi
-~/.venv/fm1/bin/python tools/fm1_install.py firmware/releases/gb1-0.2.fwsc</pre>
+~/.venv/fm1/bin/python tools/fm1_install.py firmware/releases/gb1-0.3.fwsc</pre>
       <p><strong>Linux.</strong> On Debian or Ubuntu:</p>
       <pre class="code">sudo apt install python3-mido python3-rtmidi
-python3 tools/fm1_install.py firmware/releases/gb1-0.2.fwsc</pre>
+python3 tools/fm1_install.py firmware/releases/gb1-0.3.fwsc</pre>
       <p>On other distributions, use the macOS commands.</p>
       <p>The installer shows the package and the FM-1's identity and asks before it writes anything. The FM-1 then
         restarts into GB-1 and appears to the computer as <strong>GB-1 FM-1</strong>.

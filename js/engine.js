@@ -9,6 +9,8 @@
 // send the same patches. See README.md "Patch format".
 
 import { APU, REG, MASTER_CLOCK, NOISE_DIVISORS, periodForNote } from './apu.js';
+import { Sequencer, DRUM_OF } from './sequencer.js';
+import { CHIRPS } from './chirps.js';
 
 export const FRAME_CYCLES = 65536;
 export const TICK_HZ = MASTER_CLOCK / FRAME_CYCLES; // exactly 64
@@ -190,15 +192,20 @@ class Voice {
     this.queue = []; // delayed channel events {at, ch, kind, note, vel}
     this.cs = [0, 1, 2, 3].map(() => ({ note: 60, target: 60, glide: 0, sounding: false, onTick: 0, vibPhase: 0, waveLvl: 0, waveRelCount: 0, lastP: -1, lastNoise: -1 }));
     this.loadedWave = null;
+    this.pp = null;  // the patch a STEP lane gives it (POLY), else the synth's
+    this.lane = 0;   // POLY: 1..4 while a STEP lane plays it
   }
 
-  get patch() { return this.s.patch; }
+  get patch() { return this.pp || this.s.patch; }
+
+  // the patch sounds channel i, or (AUTHENTIC, voice 0) a STEP lane drives it
+  chLive(p, i) { return !!p[CH_KEYS[i]].on || (this.s.seqAuth && this.s.mode === 'authentic' && this === this.s.voices[0]); }
 
   applyPatchStatic() {
     const p = this.patch, a = this.apu;
     let nr51 = 0;
     CH_KEYS.forEach((k, i) => {
-      if (!p[k].on) return;
+      if (!this.chLive(p, i)) return;
       if (p[k].pan & 2) nr51 |= 0x10 << i;
       if (p[k].pan & 1) nr51 |= 0x01 << i;
     });
@@ -216,14 +223,13 @@ class Voice {
     else { ev.at = this.s.tick + cp.delay; this.queue.push(ev); }
   }
 
-  start(note, vel, legato) {
+  start(note, vel, legato, prev = this.s.lastNote) {
     const p = this.patch, wasIdle = this.idle;
     if (!legato) { this.applyPatchStatic(); this.startOrder = ++this.s.order; }
     // Asleep, a real DMG's capacitor would have settled to the new NR51 long ago: no thump on the first note
     // after a patch change. Same as the firmware's voice_start (CTL_SETTLE).
     if (wasIdle) this.apu.settle();
     this.idle = false; this.gate = true;
-    const prev = this.s.lastNote;
     this.note = note;
     for (let i = 0; i < 4; i++) if (p[CH_KEYS[i]].on) this.dispatch({ ch: i, kind: legato ? 'legato' : 'on', note, vel, prev });
   }
@@ -347,7 +353,7 @@ class Voice {
     }
     const modOn = s.mod > 0;
     for (let i = 0; i < 4; i++) {
-      if (!p[CH_KEYS[i]].on) continue;
+      if (!this.chLive(p, i)) continue;
       const c = this.cs[i];
       if (c.glide > 0) {
         if (Math.abs(c.target - c.note) <= c.glide) { c.note = c.target; c.glide = 0; }
@@ -385,6 +391,16 @@ export class GBSynth {
     this.toNextTick = this.samplesPerTick;
     this.held = [];
     this.sustain = false; this.sustained = new Set();
+    // STEP mode (js/sequencer.js): the pattern's lanes, timed to the sample
+    this.seq = new Sequencer(sampleRate);
+    this.clock = 0;               // samples rendered
+    this.seqAuth = false;         // a pattern plays: in AUTHENTIC its lanes own voice 0's four channels
+    this.lanePatches = [null, null, null];   // POLY lanes 1..3 (null: the patch playing)
+    this.drums = [null, null, null, null];   // POLY lane 4: KICK SNARE NOISE HAT TOM
+    this.laneVoice = [-1, -1, -1, -1];
+    this.onStep = null;           // (step) => void, as each step plays
+    // the confirmation chirps (js/chirps.js): an APU of their own, CH1 only, at half the voices' level
+    this.chirpOn = true; this.chirpApu = null; this.chirpQ = []; this.chirpLeft = 0; this.chirpIdle = 0;
     this.setMode(opts.mode || 'authentic', opts.voices || 6);
   }
 
@@ -393,6 +409,7 @@ export class GBSynth {
     const n = this.mode === 'poly' ? clamp(voices | 0, 1, 16) : 1;
     this.voices = Array.from({ length: n }, () => new Voice(this));
     this.held = []; this.sustained.clear();
+    this.laneVoice = [-1, -1, -1, -1];
   }
 
   setPatch(p) {
@@ -420,9 +437,9 @@ export class GBSynth {
       this.held.push(note);
       v.start(note, vel, !!(v.gate && this.patch.legato));
     } else {
-      let v = this.voices.find((x) => x.gate && x.note === note);
-      if (!v) v = this.voices.filter((x) => !x.gate).sort((a, b) => a.offTick - b.offTick)[0]; // released longest ago
-      if (!v) v = this.voices.slice().sort((a, b) => a.startOrder - b.startOrder)[0];          // steal the oldest
+      let v = this.voices.find((x) => x.gate && x.note === note && !x.lane);   // (a STEP lane's voice is not the key's)
+      if (!v) v = this.pickVoice();
+      v.pp = null; v.lane = 0;
       v.start(note, vel, false);
     }
     this.lastNote = note;
@@ -438,8 +455,100 @@ export class GBSynth {
       if (this.held.length) v.start(this.held[this.held.length - 1], 100, !!this.patch.legato);
       else if (v.gate) v.release();
     } else {
-      for (const v of this.voices) if (v.gate && v.note === note) v.release();
+      for (const v of this.voices) if (v.gate && v.note === note && !v.lane) v.release();
     }
+  }
+
+  pickVoice() {
+    return this.voices.filter((x) => !x.gate).sort((a, b) => a.offTick - b.offTick)[0]   // released longest ago
+      || this.voices.slice().sort((a, b) => a.startOrder - b.startOrder)[0];              // else steal the oldest
+  }
+
+  /** Play a chirp by name (CHIRPS); a new one cuts the one sounding. Returns false when off or unknown. */
+  chirp(name) {
+    if (!this.chirpOn || !CHIRPS[name]) return false;
+    if (!this.chirpApu) {
+      const a = (this.chirpApu = new APU(this.sampleRate));
+      a.write(REG.NR52, 0x80); a.write(REG.NR50, 0x77); a.write(REG.NR51, 0x11); a.write(REG.NR12, 0x08);
+      a.settle();
+    }
+    this.chirpApu.grit = this.grit;
+    this.chirpQ = CHIRPS[name].slice();
+    this.chirpLeft = 0;
+    this.chirpIdle = this.sampleRate;           // (rendered until 1 s after it ends)
+    return true;
+  }
+
+  _chirpNote() {                                // the next note of the chirp, or silence
+    const a = this.chirpApu, n = this.chirpQ.shift();
+    if (!n) { a.write(REG.NR12, 0x08); a.write(REG.NR14, 0x80); this.chirpLeft = Infinity; return; }
+    if (n[0]) {
+      const x = periodForNote(n[0], false);
+      a.write(REG.NR10, n[3]); a.write(REG.NR11, n[2] << 6); a.write(REG.NR12, 0xc0);
+      a.write(REG.NR13, x & 0xff); a.write(REG.NR14, 0x80 | ((x >> 8) & 7));
+    } else { a.write(REG.NR12, 0x08); a.write(REG.NR14, 0x80); }
+    this.chirpLeft = Math.max(1, Math.round((n[1] * this.sampleRate) / 1000));
+  }
+
+  _renderChirp(L, R, n) {
+    if (!this.chirpApu || this.chirpIdle <= 0) return;
+    let i = 0;
+    while (i < n) {
+      if (this.chirpLeft <= 0) this._chirpNote();
+      const k = Math.min(n - i, this.chirpLeft);
+      this.chirpApu.render(L, R, i, k, 0.5);
+      this.chirpLeft -= k; i += k;
+    }
+    this.chirpIdle -= n;
+  }
+
+  // ---------------------------------------------------------------- STEP mode (README "STEP mode")
+  setPattern(bytes) { this.seq.setPattern(bytes); }
+  setLanePatches(lanes, drums) {
+    if (lanes) this.lanePatches = [0, 1, 2].map((l) => (lanes[l] ? normalizePatch(lanes[l]) : null));
+    if (drums) this.drums = [0, 1, 2, 3].map((k) => (drums[k] ? normalizePatch(drums[k]) : null));
+  }
+  lanePatch(l, note) { return l === 3 ? this.drums[DRUM_OF[note % 12]] || this.patch : this.lanePatches[l] || this.patch; }
+  seqStart() {
+    if (this.seq.playing) return;
+    this.seq.start(this.clock);
+    this.seqAuth = true;
+    this.laneVoice = [-1, -1, -1, -1];
+    const v0 = this.voices[0];
+    if (this.mode === 'authentic' && !v0.gate) v0.applyPatchStatic();
+  }
+  seqStop() {
+    if (!this.seq.playing) return;
+    for (const a of this.seq.stop()) this.laneAction(a);
+    this.seqAuth = false;
+    for (const v of this.voices) if (!v.gate) v.applyPatchStatic();
+  }
+  /** One lane action from the sequencer, on the voices (AUTHENTIC: voice 0's channel; POLY: a voice of its own). */
+  laneAction(a) {
+    const l = a.lane;
+    if (this.mode === 'authentic') {
+      const v = this.voices[0];
+      if (a.kind !== 'off' && v.idle) { v.idle = false; v.applyPatchStatic(); v.apu.settle(); }
+      if (a.kind === 'off') { if (!v.idle) v.dispatch({ ch: l, kind: 'off' }); }
+      else v.dispatch({ ch: l, kind: a.kind, note: a.note, vel: a.vel, prev: a.prev });
+      v.offTick = this.tick;
+      return;
+    }
+    const own = this.voices[this.laneVoice[l]];
+    const owned = own && own.lane === l + 1 && own.gate;
+    if (a.kind === 'off') { if (owned) own.release(); return; }
+    const p = this.lanePatch(l, a.note);
+    if (a.kind === 'legato' && owned && own.pp === p) { own.start(a.note, a.vel, true, a.prev); return; }
+    if (owned) own.release();
+    const v = this.pickVoice();
+    v.pp = p; v.lane = l + 1;
+    v.start(a.note, a.vel, false, a.prev);
+    this.laneVoice[l] = this.voices.indexOf(v);
+  }
+  _seqFire() {
+    const r = this.seq.fire();
+    for (const a of r.actions) this.laneAction(a);
+    if (this.onStep) this.onStep(r.step, r.at);
   }
 
   setSustain(on) {
@@ -469,11 +578,18 @@ export class GBSynth {
         for (const v of this.voices) if (!v.idle) v.tick();
         this.toNextTick += this.samplesPerTick;
       }
-      const k = Math.min(n - i, Math.ceil(this.toNextTick));
+      let k = Math.min(n - i, Math.ceil(this.toNextTick));
+      if (this.seq.playing) {                   // a step due inside: up to it, then the step, to the sample
+        const due = this.seq.nextAt() - this.clock;
+        if (due <= 0) { this._seqFire(); continue; }
+        if (due < k) k = due;
+      }
       for (const v of this.voices) if (!v.idle) v.apu.render(L, R, i, k, gain);
       this.toNextTick -= k;
+      this.clock += k;
       i += k;
     }
+    this._renderChirp(L, R, n);
     // Soft knee so stacked poly voices never hard-clip.
     for (let j = 0; j < n; j++) {
       const l = L[j], r = R[j];

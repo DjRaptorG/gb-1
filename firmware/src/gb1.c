@@ -40,8 +40,14 @@ static uint32_t fm1_ticks(void) { return fm1_ms * 24000u; }   /* host: the same 
 #define WQ 1024u
 #define WQ_CTL 0x10u                            /* dev WQ_CTL | v: a command for APU v (reg = CTL_...) */
 enum { CTL_RESET = 1, CTL_SETTLE, CTL_WAKE, CTL_SLEEP };
+#define WQ_AT 0x80000000u                       /* an entry with the top bit: what follows is due at sample (e & 0x7FFFFFFF)
+                                                   (STEP mode's notes, gb1_step.c); the interrupt renders up to it first */
 static uint32_t wq[WQ];                         /* dev << 16 | reg << 8 | value */
 static volatile uint32_t wq_w, wq_r;
+static volatile uint32_t smp_now;               /* interrupt -> main loop: the samples rendered (the next buffer starts here) */
+#ifdef GB1_HOST
+static int host_trig;                           /* GB_TRIG set: each trigger write, at its sample (tests/fw/step_test.py) */
+#endif
 
 static void q(uint32_t dev, uint32_t reg, uint32_t val)
 {
@@ -52,6 +58,14 @@ static void q(uint32_t dev, uint32_t reg, uint32_t val)
 #ifdef GB1_HOST
     if (host_log && dev < NV_MAX) printf("%6u ms  APU %u %02X %02X\n", fm1_ms, dev, reg & 0xFFu, val & 0xFFu);
 #endif
+}
+
+static void q_at(uint32_t at)                   /* the writes queued next are due at sample `at` (never earlier) */
+{
+    while (wq_w + 1u - wq_r > WQ) platform_poll();
+    wq[wq_w % WQ] = WQ_AT | (at & 0x7FFFFFFFu);
+    RING_PUBLISH();
+    wq_w++;
 }
 
 /* ---- the sound (audio interrupt) */
@@ -83,38 +97,84 @@ static int32_t knee(int32_t x)                  /* js render's soft knee above 0
     return x < 0 ? -y : y;
 }
 
+/* the chirps (gb1_take.c chirp()): one more APU of its own, only its CH1, mixed under the voices */
+#define CHIRP_DEV NV_MAX                        /* q() device: the chirp APU */
+#define CHIRP_WAKE 0xF0u                        /* its "registers" past the real ones: wake (settled), sleep */
+#define CHIRP_SLEEP 0xF1u
+#define CHIRP_GAIN 2048                         /* Q12: 0.5, against the voices' 1.2 */
+static gb_apu_t chirp_apu;
+static uint8_t chirp_awake;                     /* the interrupt's own */
+
+static uint32_t render_seg(uint32_t s0, uint32_t s1, int clean, int32_t g, int32_t *out, uint32_t pk)
+{                                               /* samples s0..s1 of the buffer, every APU awake; the peaks so far */
+    uint32_t v, k;
+    if (s1 <= s0) return pk;
+    if (chirp_awake) render(&chirp_apu, cyc + s0, s1 - s0, clean, CHIRP_GAIN, out + 2u * s0);
+    for (v = 0; v < NV_MAX; v++) {
+        gb_apu_t *a = &apu[v];
+        if (!awake[v]) continue;
+        render(a, cyc + s0, s1 - s0, clean, g, out + 2u * s0);
+        for (k = 0; k < 4u; k++) {
+            uint32_t sh = k * 8u;
+            if (a->peak[k] > (pk >> sh & 0xFFu)) pk = (pk & ~(0xFFu << sh)) | (uint32_t)a->peak[k] << sh;
+        }
+    }
+    return pk;
+}
+
 static void app_audio(int32_t *out, uint32_t n)
 {
-    uint32_t i, v, t0 = fm1_ticks(), dt, pk = 0, r;
+    uint32_t i, v, t0 = fm1_ticks(), dt, pk = 0, r, seg = 0;
     int clean = !grit;
     int32_t g = gain_q12;
+    gb_clock_take(&clk, cyc, n);
     while (wq_r != wq_w) {
         uint32_t e = wq[wq_r % WQ], dev = e >> 16, reg = e >> 8 & 0xFFu, val = e & 0xFFu;
-        if (dev & WQ_CTL) {
+        if (e & WQ_AT) {                        /* the rest is due at a sample: render up to it, or wait for it */
+            uint32_t at = (e - smp_now) & 0x7FFFFFFFu;
+            if (at >= 0x40000000u) at = 0;     /* (already past: now) */
+            if (at >= n) break;                 /* a later buffer's */
+            if (at > seg) { pk = render_seg(seg, at, clean, g, out, pk); seg = at; }
+            wq_r++;
+            continue;
+        }
+        if (dev == CHIRP_DEV) {
+            if (reg == CHIRP_WAKE) {            /* CH1 only, both sides, its DAC on at volume 0, the capacitor charged */
+                gb_apu_init(&chirp_apu);
+                gb_apu_write(&chirp_apu, GB_NR51, 0x11);
+                gb_apu_write(&chirp_apu, GB_NR12, 0x08);
+                gb_apu_settle(&chirp_apu);
+                chirp_awake = 1;
+            }
+            else if (reg == CHIRP_SLEEP) chirp_awake = 0;
+            else gb_apu_write(&chirp_apu, reg, val);
+        } else if (dev & WQ_CTL) {
             v = dev & (NV_MAX - 1u);
             if (reg == CTL_RESET) { gb_apu_init(&apu[v]); awake[v] = 0; quiet_seq[v] = 0; }
             else if (reg == CTL_SETTLE) gb_apu_settle(&apu[v]);
             else if (reg == CTL_WAKE) awake[v] = 1;
             else if (reg == CTL_SLEEP) awake[v] = 0;
-        } else if (dev < NV_MAX) gb_apu_write(&apu[dev], reg, val);
+        } else if (dev < NV_MAX) {
+            gb_apu_write(&apu[dev], reg, val);
+#ifdef GB1_HOST
+            if (host_trig && (val & 0x80u) && (reg == GB_NR14 || reg == GB_NR24 || reg == GB_NR34 || reg == GB_NR44))
+                printf("smp %u APU %u trig %02X\n", smp_now + seg, dev, reg);
+#endif
+        }
         wq_r++;
     }
     r = wq_r + 1u;
-    gb_clock_take(&clk, cyc, n);
+    pk = render_seg(seg, n, clean, g, out, pk);
     for (v = 0; v < NV_MAX; v++) {
         gb_apu_t *a = &apu[v];
         uint32_t k;
         if (!awake[v]) continue;
-        render(a, cyc, n, clean, g, out);
-        for (k = 0; k < 4u; k++) {
-            uint32_t sh = k * 8u;
-            ch_stat[v][k] = gb_apu_status(a, k);
-            if (a->peak[k] > (pk >> sh & 0xFFu)) pk = (pk & ~(0xFFu << sh)) | (uint32_t)a->peak[k] << sh;
-        }
+        for (k = 0; k < 4u; k++) ch_stat[v][k] = gb_apu_status(a, k);
         stat_seq[v] = r;
         quiet_seq[v] = gb_apu_quiet(a) ? r : 0u;
     }
     meter = pk;
+    smp_now += n;
     for (i = 0; i < 2u * n; i++) out[i] = settle || local_off ? 0 : knee(out[i]);
     if (settle) settle--;
     dt = fm1_ticks() - t0;
@@ -255,12 +315,20 @@ static int32_t slot_step(uint32_t from, int32_t turn)   /* the next used slot th
 #define TAKE_AT 0x000B4000u
 #define TAKE_LEN (64u * 1024u)
 #endif
+#ifndef PAT_AT                                  /* the STEP patterns (gb1_step.c): 8 x 4 KiB after the takes */
+#define PAT_AT 0x000C4000u
+#define PAT_LEN (32u * 1024u)
+#endif
+#ifndef CHAIN_AT                                /* the chains (gb1_chain.c): 4 x 4 KiB after the patterns */
+#define CHAIN_AT 0x000CC000u
+#define CHAIN_LEN (16u * 1024u)
+#endif
 #define STORE_MAGIC 0x4C314247u                 /* "GB1L" */
 #define STORE_VER (PATCH_BYTES | 1u << 24)
 typedef struct { uint32_t magic, ver, len, crc; } store_head_t;
 
 #ifdef GB1_HOST                                 /* host: the flash as a RAM array (one run) */
-static uint8_t host_flash[TAKE_AT + TAKE_LEN - STORE_AT];
+static uint8_t host_flash[CHAIN_AT + CHAIN_LEN - STORE_AT];
 static int store_erase(uint32_t off) { uint32_t i; for (i = 0; i < 0x1000u; i++) host_flash[off - STORE_AT + i] = 0xFF; return 0; }
 static int store_write(uint32_t off, const void *p, uint32_t n) { const uint8_t *b = p; while (n--) host_flash[off++ - STORE_AT] &= *b++; return 0; }
 static int store_read(uint32_t off, void *p, uint32_t n) { uint8_t *b = p; while (n--) *b++ = host_flash[off++ - STORE_AT]; return 0; }
@@ -329,10 +397,17 @@ typedef struct {
     int32_t note, off_tick;
     uint32_t start_order, last_w, nq;
     uint8_t gate, idle, wave_ok, wave[16];
+    uint8_t lane;                               /* POLY: 1..4 when a STEP lane plays it (gb1_step.c), else 0 */
+    const gbp_t *pp;                            /* the patch it plays: &cur, or a STEP lane's (gb1_step.c) */
     ev_t q[QN];
     vch_t cs[4];
 } voice_t;
 static voice_t vo[NV_MAX];
+static uint32_t sq_auth;                        /* 1: a pattern plays in AUTHENTIC; its lanes own voice 0's four channels */
+static int ch_live(uint32_t v, const gbp_t *P, uint32_t i)   /* the patch sounds channel i, or a STEP lane drives it */
+{
+    return P->ch[i].on || (v == 0u && sq_auth && mode == MODE_AUTH);
+}
 
 static const uint8_t ENV_REG[4] = {GB_NR12, GB_NR22, 0, GB_NR42};
 static const uint8_t HI_REG[4] = {GB_NR14, GB_NR24, GB_NR34, GB_NR44};
@@ -344,15 +419,16 @@ static void ctl(uint32_t v, uint32_t cmd) { q(WQ_CTL | v, cmd, 0); vo[v].last_w 
 static int32_t pitch_for(uint32_t v, uint32_t i)   /* js pitchFor, q8 */
 {
     const voice_t *w = &vo[v];
+    const gbp_t *P = w->pp;
     const vch_t *c = &w->cs[i];
-    const chp_t *cp = &cur.ch[i];
+    const chp_t *cp = &P->ch[i];
     int32_t n, depth;
     if (i < 3u && cp->fixed > 0) return (int32_t)cp->fixed << 8;
     n = c->note;
     if (i < 3u) n += cp->coarse * 256 + (cp->fine * 256 + (cp->fine < 0 ? -50 : 50)) / 100;
     n += bend14 * (int32_t)bend_range / 32;
-    if (cur.arp_on) n += cur.arp[(uint32_t)((tick - c->on_tick) / cur.arp_speed) % cur.arp_n] * 256;
-    depth = cur.vib_depth + (int32_t)mod8;
+    if (P->arp_on) n += P->arp[(uint32_t)((tick - c->on_tick) / P->arp_speed) % P->arp_n] * 256;
+    depth = P->vib_depth + (int32_t)mod8;
     if (depth > 0) {
         int32_t ph = c->vib_phase & 127, tri = ph < 32 ? ph : ph < 96 ? 64 - ph : ph - 128;
         n += tri * depth;                       /* (tri / 32) (depth / 8) semitones */
@@ -371,15 +447,16 @@ static uint32_t chan_stat(uint32_t v, uint32_t i)   /* enabled | vol << 1 | freq
 static void apply_static(uint32_t v)            /* js applyPatchStatic: NR51 and the wave RAM */
 {
     voice_t *w = &vo[v];
+    const gbp_t *P = w->pp;
     uint32_t i, nr51 = 0;
     uint8_t wb[16];
     for (i = 0; i < 4u; i++) {
-        if (!cur.ch[i].on) continue;
-        if (cur.ch[i].pan & 2u) nr51 |= 0x10u << i;
-        if (cur.ch[i].pan & 1u) nr51 |= 0x01u << i;
+        if (!ch_live(v, P, i)) continue;
+        if (P->ch[i].pan & 2u) nr51 |= 0x10u << i;
+        if (P->ch[i].pan & 1u) nr51 |= 0x01u << i;
     }
     wr(v, GB_NR51, nr51);
-    for (i = 0; i < 16u; i++) wb[i] = (uint8_t)(cur.wave[2u * i] << 4 | cur.wave[2u * i + 1u]);
+    for (i = 0; i < 16u; i++) wb[i] = (uint8_t)(P->wave[2u * i] << 4 | P->wave[2u * i + 1u]);
     if (!w->wave_ok || memcmp(wb, w->wave, 16)) {
         for (i = 0; i < 16u; i++) wr(v, GB_WAVE + i, wb[i]);
         memcpy(w->wave, wb, 16);
@@ -389,7 +466,7 @@ static void apply_static(uint32_t v)            /* js applyPatchStatic: NR51 and
 
 static void write_noise(uint32_t v, int force)
 {
-    const chp_t *cp = &cur.ch[3];
+    const chp_t *cp = &vo[v].pp->ch[3];
     vch_t *c = &vo[v].cs[3];
     uint32_t sd = cp->key_track ? noise_of(pitch_for(v, 3)) : (uint32_t)cp->shift << 4 | cp->divisor;
     int32_t x = (int32_t)((sd & 0xF0u) | (uint32_t)cp->width7 << 3 | (sd & 7u));
@@ -399,9 +476,10 @@ static void write_noise(uint32_t v, int force)
 static void update_pitch(uint32_t v, uint32_t i, int force)
 {
     vch_t *c = &vo[v].cs[i];
+    const gbp_t *P = vo[v].pp;
     int32_t x;
-    if (i == 3u) { if (cur.ch[3].key_track) write_noise(v, force); return; }
-    if (i == 0u && cur.sw_shift && cur.sw_period) return;   /* the sweep unit owns CH1's period */
+    if (i == 3u) { if (P->ch[3].key_track) write_noise(v, force); return; }
+    if (i == 0u && P->sw_shift && P->sw_period) return;   /* the sweep unit owns CH1's period */
     x = period_of(pitch_for(v, i), i == 2u);
     if (force || x != c->last_p) {
         wr(v, LO_REG[i], (uint32_t)x & 0xFFu);
@@ -410,13 +488,13 @@ static void update_pitch(uint32_t v, uint32_t i, int force)
     }
 }
 
-static void glide_from(vch_t *c, int32_t from, int32_t to)   /* q8 */
+static void glide_from(const gbp_t *P, vch_t *c, int32_t from, int32_t to)   /* q8 */
 {
     c->target = to;
-    if (cur.porta > 0 && from >= 0) {
+    if (P->porta > 0 && from >= 0) {
         int32_t d = to > from ? to - from : from - to;
         c->note = from;
-        c->glide = (d + cur.porta - 1) / cur.porta;
+        c->glide = (d + P->porta - 1) / P->porta;
     } else { c->note = to; c->glide = 0; }
 }
 
@@ -425,37 +503,38 @@ static void channel_event(uint32_t v, const ev_t *ev)   /* js channelEvent */
     voice_t *w = &vo[v];
     uint32_t i = ev->ch;
     vch_t *c = &w->cs[i];
-    const chp_t *cp = &cur.ch[i];
+    const gbp_t *P = w->pp;
+    const chp_t *cp = &P->ch[i];
     if (ev->kind == EV_OFF) {
         uint32_t st;
         c->sounding = 0;
         if (i == 2u) {
-            if (cur.release > 0) c->wave_rel = (uint8_t)(cur.release * 2u);
+            if (P->release > 0) c->wave_rel = (uint8_t)(P->release * 2u);
             else { c->wave_lvl = 0; wr(v, GB_NR32, 0); }
             return;
         }
         st = chan_stat(v, i);               /* release: retrigger decaying from the volume now, or mute */
-        wr(v, ENV_REG[i], cur.release > 0 && (st & 1u) && (st >> 1 & 15u) ? (st >> 1 & 15u) << 4 | cur.release : 0x08u);
+        wr(v, ENV_REG[i], P->release > 0 && (st & 1u) && (st >> 1 & 15u) ? (st >> 1 & 15u) << 4 | P->release : 0x08u);
         if (i == 0u) wr(v, GB_NR10, 0);
         wr(v, HI_REG[i], 0x80u | (i < 2u ? (st >> 5 >> 8) & 7u : 0u));
         return;
     }
     if (ev->kind == EV_LEGATO) {
-        glide_from(c, c->note, (int32_t)ev->note << 8);
+        glide_from(w->pp, c, c->note, (int32_t)ev->note << 8);
         update_pitch(v, i, 1);
         return;
     }
     c->on_tick = tick;
     c->sounding = 1;
     c->vib_phase = 0;
-    glide_from(c, ev->prev >= 0 ? (int32_t)ev->prev << 8 : -1, (int32_t)ev->note << 8);
+    glide_from(w->pp, c, ev->prev >= 0 ? (int32_t)ev->prev << 8 : -1, (int32_t)ev->note << 8);
     if (i != 2u) {
         int32_t vol = cp->vol, env, len = cp->length ? 64 - cp->length : 0;
-        if (vol > 0 && cur.vel_sens) { vol = (vol * ev->vel * 2 + 127) / 254; if (vol < 1) vol = 1; }
+        if (vol > 0 && P->vel_sens) { vol = (vol * ev->vel * 2 + 127) / 254; if (vol < 1) vol = 1; }
         env = vol << 4 | cp->env_up << 3 | cp->env_period;
         wr(v, ENV_REG[i], env & 0xF8 ? (uint32_t)env : 0x08u);   /* never let the DAC switch off */
         c->len_en = cp->length ? 1u : 0u;
-        if (i == 0u) wr(v, GB_NR10, (uint32_t)(cur.sw_period << 4 | cur.sw_neg << 3 | cur.sw_shift));
+        if (i == 0u) wr(v, GB_NR10, (uint32_t)(P->sw_period << 4 | P->sw_neg << 3 | P->sw_shift));
         if (i < 2u) {
             int32_t x = c->last_p = period_of(pitch_for(v, i), 0);
             wr(v, i == 0u ? GB_NR11 : GB_NR21, (uint32_t)(cp->duty << 6) | ((uint32_t)len & 63u));
@@ -470,7 +549,7 @@ static void channel_event(uint32_t v, const ev_t *ev)   /* js channelEvent */
         c->trig_w = wq_w;
     } else {                                    /* wave: no envelope; velocity picks 100/50/25% for soft notes */
         int32_t lvl = cp->level, x;
-        if (lvl > 0 && cur.vel_sens) { if (ev->vel < 40) lvl = lvl + 2 > 3 ? 3 : lvl + 2; else if (ev->vel < 80) lvl = lvl + 1 > 3 ? 3 : lvl + 1; }
+        if (lvl > 0 && P->vel_sens) { if (ev->vel < 40) lvl = lvl + 2 > 3 ? 3 : lvl + 2; else if (ev->vel < 80) lvl = lvl + 1 > 3 ? 3 : lvl + 1; }
         c->wave_lvl = (uint8_t)lvl;
         c->wave_rel = 0;
         c->len_en = cp->length ? 1u : 0u;
@@ -487,7 +566,7 @@ static void channel_event(uint32_t v, const ev_t *ev)   /* js channelEvent */
 static void dispatch(uint32_t v, ev_t ev)
 {
     voice_t *w = &vo[v];
-    uint32_t d = cur.ch[ev.ch].delay;
+    uint32_t d = w->pp->ch[ev.ch].delay;
     if (d == 0 || w->nq >= QN) { channel_event(v, &ev); return; }   /* (a full queue plays it now) */
     ev.at = tick + (int32_t)d;
     w->q[w->nq++] = ev;
@@ -505,6 +584,7 @@ static void voice_init(uint32_t v)              /* js new Voice: DACs on at volu
     wr(v, GB_NR12, 0x08); wr(v, GB_NR22, 0x08); wr(v, GB_NR42, 0x08);
     wr(v, GB_NR30, 0x80); wr(v, GB_NR32, 0x00);
     ctl(v, CTL_SETTLE);
+    w->pp = &cur;
     w->note = -1;
     w->idle = 1;
     w->off_tick = -1000000000;
@@ -514,9 +594,10 @@ static void voice_init(uint32_t v)              /* js new Voice: DACs on at volu
     }
 }
 
-static void voice_start(uint32_t v, uint32_t note, uint32_t vel, int legato)
+static void voice_start(uint32_t v, uint32_t note, uint32_t vel, int legato, int32_t prev)
 {
     voice_t *w = &vo[v];
+    const gbp_t *P = w->pp;
     uint32_t i, was_idle = w->idle;
     if (was_idle) ctl(v, CTL_WAKE);
     if (!legato) { apply_static(v); w->start_order = ++order; }
@@ -526,8 +607,8 @@ static void voice_start(uint32_t v, uint32_t note, uint32_t vel, int legato)
     w->gate = 1;
     w->note = (int32_t)note;
     for (i = 0; i < 4u; i++)
-        if (cur.ch[i].on) {
-            ev_t e = {0, (uint8_t)i, (uint8_t)(legato ? EV_LEGATO : EV_ON), (uint8_t)note, (uint8_t)vel, (int16_t)last_note};
+        if (P->ch[i].on) {
+            ev_t e = {0, (uint8_t)i, (uint8_t)(legato ? EV_LEGATO : EV_ON), (uint8_t)note, (uint8_t)vel, (int16_t)prev};
             dispatch(v, e);
         }
 }
@@ -538,7 +619,7 @@ static void voice_release(uint32_t v)
     vo[v].gate = 0;
     vo[v].off_tick = tick;
     for (i = 0; i < 4u; i++)
-        if (cur.ch[i].on) { ev_t e = {0, (uint8_t)i, EV_OFF, 0, 0, -1}; dispatch(v, e); }
+        if (vo[v].pp->ch[i].on) { ev_t e = {0, (uint8_t)i, EV_OFF, 0, 0, -1}; dispatch(v, e); }
 }
 
 static void voice_kill(uint32_t v)
@@ -557,6 +638,7 @@ static void voice_kill(uint32_t v)
 static void voice_tick(uint32_t v)              /* js Voice.tick: a driver frame */
 {
     voice_t *w = &vo[v];
+    const gbp_t *P = w->pp;
     uint32_t i, k, m = 0;
     if (w->nq) {                                /* the delayed events that are due, in order */
         ev_t due[QN];
@@ -570,18 +652,18 @@ static void voice_tick(uint32_t v)              /* js Voice.tick: a driver frame
     }
     for (i = 0; i < 4u; i++) {
         vch_t *c = &w->cs[i];
-        if (!cur.ch[i].on) continue;
+        if (!ch_live(v, P, i)) continue;
         if (c->glide > 0) {
             int32_t d = c->target - c->note;
             if ((d < 0 ? -d : d) <= c->glide) { c->note = c->target; c->glide = 0; }
             else c->note += d > 0 ? c->glide : -c->glide;
         }
-        if (mod8 > 0 || tick - c->on_tick >= cur.vib_delay) c->vib_phase = (uint8_t)((c->vib_phase + cur.vib_rate) & 127u);
+        if (mod8 > 0 || tick - c->on_tick >= P->vib_delay) c->vib_phase = (uint8_t)((c->vib_phase + P->vib_rate) & 127u);
         update_pitch(v, i, 0);
         if (i == 2u && !c->sounding && c->wave_lvl > 0 && c->wave_rel > 0 && --c->wave_rel == 0) {
             c->wave_lvl = c->wave_lvl == 1u ? 2u : c->wave_lvl == 2u ? 3u : 0u;   /* 100 -> 50 -> 25 -> off */
             wr(v, GB_NR32, (uint32_t)c->wave_lvl << 5);
-            if (c->wave_lvl) c->wave_rel = (uint8_t)(cur.release * 2u);
+            if (c->wave_lvl) c->wave_rel = (uint8_t)(P->release * 2u);
         }
     }
     if (!w->gate && !w->nq && tick - w->off_tick > 32) {
@@ -629,9 +711,19 @@ static void set_master(uint32_t m)
 
 static void note_off(uint32_t note);
 
+static uint32_t pick_voice(void)                /* POLY: the voice released longest ago, else the oldest */
+{
+    uint32_t k, best;
+    for (best = nv, k = 0; k < nv; k++)
+        if (!vo[k].gate && (best == nv || vo[k].off_tick < vo[best].off_tick)) best = k;
+    if (best == nv)
+        for (best = 0, k = 1; k < nv; k++) if ((int32_t)(vo[k].start_order - vo[best].start_order) < 0) best = k;
+    return best;
+}
+
 static void note_on(uint32_t note, uint32_t vel)
 {
-    uint32_t v, k, best;
+    uint32_t v, k;
     if (note > 127u) return;
     if (!vel) { note_off(note); return; }
     sustained[note >> 3] &= (uint8_t)~(1u << (note & 7u));
@@ -640,17 +732,13 @@ static void note_on(uint32_t note, uint32_t vel)
         nheld = (uint8_t)v;
         if (nheld == sizeof held) { for (k = 1; k < nheld; k++) held[k - 1u] = held[k]; nheld--; }   /* (the oldest goes) */
         held[nheld++] = (uint8_t)note;
-        voice_start(0, note, vel, vo[0].gate && cur.legato);
-    } else {
-        for (v = 0; v < nv && !(vo[v].gate && vo[v].note == (int32_t)note); v++) ;
-        if (v == nv) {                          /* released longest ago, else the oldest */
-            for (best = nv, k = 0; k < nv; k++)
-                if (!vo[k].gate && (best == nv || vo[k].off_tick < vo[best].off_tick)) best = k;
-            if (best == nv)
-                for (best = 0, k = 1; k < nv; k++) if ((int32_t)(vo[k].start_order - vo[best].start_order) < 0) best = k;
-            v = best;
-        }
-        voice_start(v, note, vel, 0);
+        voice_start(0, note, vel, vo[0].gate && cur.legato, last_note);
+    } else {                                    /* (a STEP lane's voice is not the key's) */
+        for (v = 0; v < nv && !(vo[v].gate && vo[v].note == (int32_t)note && !vo[v].lane); v++) ;
+        if (v == nv) v = pick_voice();
+        vo[v].pp = &cur;
+        vo[v].lane = 0;
+        voice_start(v, note, vel, 0, last_note);
     }
     last_note = (int32_t)note;
 }
@@ -665,10 +753,10 @@ static void note_off(uint32_t note)
         for (k = 0, v = 0; k < nheld; k++) if (held[k] != note) held[v++] = held[k];
         nheld = (uint8_t)v;
         if (!top) return;
-        if (nheld) voice_start(0, held[nheld - 1u], 100, cur.legato);
+        if (nheld) voice_start(0, held[nheld - 1u], 100, cur.legato, last_note);
         else if (vo[0].gate) voice_release(0);
     } else {
-        for (v = 0; v < nv; v++) if (vo[v].gate && vo[v].note == (int32_t)note) voice_release(v);
+        for (v = 0; v < nv; v++) if (vo[v].gate && vo[v].note == (int32_t)note && !vo[v].lane) voice_release(v);
     }
 }
 
@@ -693,7 +781,10 @@ static void all_off(void)
 /* ---- settings, in the store's last sector, apart from the library */
 #define SET_AT (STORE_AT + STORE_LEN - 0x1000u)
 #define SET_MAGIC 0x53314247u                   /* "GB1S" */
-typedef struct { uint8_t mode, poly_n, grit, bend_range, master, slot, local_off, pad; } settings_t;   /* (0.1: local_off 0) */
+typedef struct { uint8_t mode, poly_n, grit, bend_range, master, slot, local_off, quiet; } settings_t;   /* (0.1: local_off 0;
+                                                   quiet: bit 0 no MIDI clock, bit 1 no chirps; 0.1 and 0.2 kept 0: both on) */
+static uint32_t clock_off;                      /* 1: no MIDI clock out while a pattern plays */
+static uint32_t chirp_off;                      /* 1: no chirps (gb1_take.c chirp()) */
 
 static uint32_t settings_keep(void)             /* 0 kept; 4 erase failed; 5 write failed */
 {
@@ -701,7 +792,7 @@ static uint32_t settings_keep(void)             /* 0 kept; 4 erase failed; 5 wri
     uint32_t h[2];
     memset(&s, 0, sizeof s);
     s.mode = (uint8_t)mode; s.poly_n = (uint8_t)poly_n; s.grit = (uint8_t)grit; s.bend_range = (uint8_t)bend_range;
-    s.master = (uint8_t)master; s.slot = (uint8_t)cur_slot; s.local_off = (uint8_t)local_off;
+    s.master = (uint8_t)master; s.slot = (uint8_t)cur_slot; s.local_off = (uint8_t)local_off; s.quiet = (uint8_t)(clock_off | chirp_off << 1);
     h[0] = SET_MAGIC;
     h[1] = crc(&s, sizeof s);
     if (store_erase(SET_AT)) return 4;
@@ -728,7 +819,10 @@ static void settings_init(void)                 /* what was kept if it is whole,
     int kept = !store_read(SET_AT, h, sizeof h) && h[0] == SET_MAGIC && !store_read(SET_AT + sizeof h, &s, sizeof s) &&
                crc(&s, sizeof s) == h[1] && s.mode < NMODE && s.poly_n >= 1u && s.poly_n <= NV_MAX && s.bend_range <= 24u &&
                s.master <= 7u;
-    if (kept) { grit = s.grit ? 1u : 0u; bend_range = s.bend_range; master = s.master; local_off = s.local_off ? 1u : 0u; }
+    if (kept) {
+        grit = s.grit ? 1u : 0u; bend_range = s.bend_range; master = s.master; local_off = s.local_off ? 1u : 0u;
+        clock_off = s.quiet & 1u; chirp_off = s.quiet >> 1 & 1u;
+    }
     set_mode(kept ? s.mode : MODE_AUTH, kept ? s.poly_n : 6u);
     cur_slot = kept && slot_used(s.slot) ? s.slot : first;
     unpack(&cur, lib[cur_slot]);
@@ -779,11 +873,14 @@ enum { TK_WAIT, TK_ON, TK_OFF, TK_SLOT, TK_CC, TK_BEND, TK_KNOB, TK_CTX };
 static void tk_in(uint32_t type, uint32_t a, uint32_t b);
 static void tk_init(void);
 static int patch_cc(uint32_t cc) { return cc == 5u || cc == 10u || (cc >= 70u && cc <= 84u); }
+static void sq_key(uint32_t note, uint32_t vel);   /* STEP entry (gb1_step.c): a note played is written to the step */
+static void sq_init(void);
+static void chain_init(void);
 
 static void midi_in(uint32_t st, uint32_t d1, uint32_t d2)
 {
     uint32_t type = st & 0xF0u;
-    if (type == 0x90u && d2) { tk_in(TK_ON, d1, d2); note_on(d1, d2); }
+    if (type == 0x90u && d2) { tk_in(TK_ON, d1, d2); note_on(d1, d2); sq_key(d1, d2); }
     else if (type == 0x80u || type == 0x90u) { tk_in(TK_OFF, d1, 0); note_off(d1); }
     else if (type == 0xE0u) { tk_in(TK_BEND, d1, d2); bend14 = (int32_t)(d1 | d2 << 7) - 8192; }
     else if (type == 0xC0u) { if (slot_used(d1)) tk_in(TK_SLOT, d1, 0); load_slot(d1); dirty = BANDS_ALL; }
@@ -924,8 +1021,17 @@ static int page_cc(uint32_t cc, uint32_t v)     /* 1: a channel 16 CC that was t
         memset(lib, 0xAA, sizeof lib);
         store_load();
         tk_init();                              /* (and the take in RAM is gone) */
+        sq_init();                              /* (the pattern too: slot 1's again) */
+        chain_init();
         out16(0x4C, 0);
         return 1;
+    case 0x4B: case 0x4A: {                     /* host tests only: damage pattern slot v's (4B) or chain slot v's (4A)
+                                                   flash, one byte */
+        uint32_t at = cc == 0x4Bu ? PAT_AT + (v & 7u) * 0x1000u + 100u : CHAIN_AT + (v & 3u) * 0x1000u + 9u;
+        host_flash[at - STORE_AT] ^= 0x10u;
+        out16(cc, v);
+        return 1;
+    }
 #endif
     }
     return 0;
@@ -943,10 +1049,11 @@ static void page_tell(void)                     /* the patch playing changed on 
 
 /* ---- the pages: a button each (again: its second page), four knobs each */
 enum { PG_CH1, PG_SWEEP, PG_CH2, PG_TUNE, PG_WAVE, PG_DRAW, PG_NOISE, PG_NOISE2, PG_MOD, PG_ARP, PG_PATCH, PG_GLO,
-       PG_GLO2, PG_TAKE, NPAGE };
+       PG_GLO2, PG_TAKE, PG_CHAIN, PG_STEP, PG_PAT, NPAGE };
 static const char *const PAGE_NAME[NPAGE] = {"PULSE 1", "SWEEP", "PULSE 2", "TUNE", "WAVE", "WAVE DRAW", "NOISE",
-                                             "NOISE 2", "MOD", "ARP", "PATCH", "GLOBAL", "MASTER", "TAKE"};
-static const int8_t PAGE_CH[NPAGE] = {0, 0, 1, -2, 2, 2, 3, 3, -1, -1, -1, -1, -1, -1};   /* -2: the TUNE channel */
+                                             "NOISE 2", "MOD", "ARP", "PATCH", "GLOBAL", "MASTER", "RECORD: TAKE",
+                                             "CHAIN", "STEP", "STEP: PATTERN"};
+static const int8_t PAGE_CH[NPAGE] = {0, 0, 1, -2, 2, 2, 3, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1};   /* -2: the TUNE channel */
 typedef struct { const char *name; int16_t lo, hi, step; } knob_t;
 static const knob_t KNOB[NPAGE][4] = {
     {{"DUTY", 0, 3, 1}, {"VOLUME", 0, 15, 1}, {"ENV", -7, 7, 1}, {"PAN", 0, 3, 1}},
@@ -961,11 +1068,20 @@ static const knob_t KNOB[NPAGE][4] = {
     {{"SPEED", 1, 15, 1}, {"NOTE 2", -48, 48, 1}, {"NOTE 3", -48, 48, 1}, {"NOTE 4", -48, 48, 1}},
     {{"NOTE 1", -48, 48, 1}, {"VELOCITY", 0, 1, 1}, {"LEGATO", 0, 1, 1}, {"TYPE", 0, 7, 1}},
     {{"MODE", 0, NMODE - 1, 1}, {"VOICES", 1, NV_MAX, 1}, {"GRIT", 0, 1, 1}, {"BEND", 0, 24, 1}},
-    {{"MASTER", 0, 7, 1}, {"LOCAL", 0, 1, 1}, {"", 0, 0, 0}, {"", 0, 0, 0}},
-    {{"SLOT", 1, 8, 1}, {"MODE", 0, 1, 1}, {"", 0, 0, 0}, {"", 0, 0, 0}},
+    {{"MASTER", 0, 7, 1}, {"LOCAL", 0, 1, 1}, {"CLOCK", 0, 1, 1}, {"CHIRPS", 0, 1, 1}},
+    {{"SLOT", 1, 8, 1}, {"MODE", 0, 1, 1}, {"", 0, 0, 0}, {"CLEAR", -1, 1, 1}},
+    {{"STEP", 1, 16, 1}, {"TAKE", 1, 8, 1}, {"REPEATS", 1, 16, 1}, {"LENGTH", 1, 16, 1}},
+    {{"NOTE", -1, 127, 1}, {"VELOCITY", 1, 127, 1}, {"ACCENT", 0, 1, 1}, {"TIE", 0, 1, 1}},
+    {{"TEMPO", 40, 300, 1}, {"SWING", 50, 75, 1}, {"LENGTH", 1, 64, 1}, {"SLOT", 1, 8, 1}},
 };
 static int32_t tk_knob_get(uint32_t k);
 static void tk_knob_set(uint32_t k, int32_t v);
+static int32_t sq_knob_get(uint32_t pg, uint32_t k);
+static void sq_knob_set(uint32_t pg, uint32_t k, int32_t v);
+static int sq_knob_live(uint32_t pg, uint32_t k);
+static int32_t chn_knob_get(uint32_t k);
+static void chn_knob_set(uint32_t k, int32_t v);
+static uint8_t chain_on;
 static const char *const CATEGORY[8] = {"LEAD", "BASS", "PAD", "PLUCK", "CHORD", "FX", "DRUM", "KEYS"};
 static uint32_t page, tune_ch, draw_pos;
 
@@ -1029,14 +1145,19 @@ static int32_t knob_get(uint32_t pg, uint32_t k)
     case PG_GLO * 4 + 3: return (int32_t)bend_range;
     case PG_GLO2 * 4 + 0: return (int32_t)master;
     case PG_GLO2 * 4 + 1: return !local_off;
+    case PG_GLO2 * 4 + 2: return !clock_off;
+    case PG_GLO2 * 4 + 3: return !chirp_off;
     case PG_TAKE * 4 + 0: case PG_TAKE * 4 + 1: return tk_knob_get(k);
     }
+    if (pg == PG_STEP || pg == PG_PAT) return sq_knob_get(pg, k);
+    if (pg == PG_CHAIN) return chn_knob_get(k);
     return 0;
 }
 
 static int knob_live(uint32_t pg, uint32_t k)   /* 1: the knob is there on this page (TUNE on CH4: DELAY only) */
 {
     if (!KNOB[pg][k].name[0]) return 0;
+    if (pg == PG_STEP) return sq_knob_live(pg, k);
     return !(pg == PG_TUNE && tune_ch == 3u && k != 2u);
 }
 
@@ -1093,7 +1214,12 @@ static void knob_set(uint32_t pg, uint32_t k, int32_t v)   /* to the patch (hear
     case PG_GLO * 4 + 3: bend_range = (uint32_t)v; return;
     case PG_GLO2 * 4 + 0: set_master((uint32_t)v); return;
     case PG_GLO2 * 4 + 1: local_off = v ? 0u : 1u; return;
-    case PG_TAKE * 4 + 0: case PG_TAKE * 4 + 1: tk_knob_set(k, v); return;
+    case PG_GLO2 * 4 + 2: clock_off = v ? 0u : 1u; return;
+    case PG_GLO2 * 4 + 3: chirp_off = v ? 0u : 1u; return;
+    case PG_TAKE * 4 + 0: case PG_TAKE * 4 + 1: case PG_TAKE * 4 + 3: tk_knob_set(k, v); return;
+    case PG_STEP * 4 + 0: case PG_STEP * 4 + 1: case PG_STEP * 4 + 2: case PG_STEP * 4 + 3:
+    case PG_PAT * 4 + 0: case PG_PAT * 4 + 1: case PG_PAT * 4 + 2: case PG_PAT * 4 + 3: sq_knob_set(pg, k, v); return;
+    case PG_CHAIN * 4 + 0: case PG_CHAIN * 4 + 1: case PG_CHAIN * 4 + 2: case PG_CHAIN * 4 + 3: chn_knob_set(k, v); return;
     default: return;
     }
     edited = 1;
@@ -1186,6 +1312,8 @@ static void text_c(int32_t x, int32_t w, int32_t y, const char *s, uint16_t c) {
 
 static uint32_t page_ch(void) { return PAGE_CH[page] == -2 ? tune_ch : (uint32_t)PAGE_CH[page]; }
 
+#include "gb1_step.c"                          /* (STEP mode: after the drawing helpers it uses) */
+
 static void knob_text(uint32_t pg, uint32_t k, int32_t v, char *s)
 {
     static const char *const DUTY[4] = {"12.5%", "25%", "50%", "75%"};
@@ -1211,8 +1339,14 @@ static void knob_text(uint32_t pg, uint32_t k, int32_t v, char *s)
     case PG_NOISE2 * 4 + 1: case PG_PATCH * 4 + 1: case PG_PATCH * 4 + 2: put_str(s, v ? "ON" : "OFF"); return;
     case PG_PATCH * 4 + 3: put_str(s, CATEGORY[v & 7]); return;
     case PG_GLO * 4 + 0: put_str(s, v ? "POLY" : "AUTH"); return;
-    case PG_GLO * 4 + 2: case PG_GLO2 * 4 + 1: put_str(s, v ? "ON" : "OFF"); return;
+    case PG_GLO * 4 + 2: case PG_GLO2 * 4 + 1: case PG_GLO2 * 4 + 2: case PG_GLO2 * 4 + 3: case PG_STEP * 4 + 2: case PG_STEP * 4 + 3:
+        put_str(s, v ? "ON" : "OFF"); return;
     case PG_TAKE * 4 + 1: put_str(s, v ? "ONCE" : "LOOP"); return;
+    case PG_TAKE * 4 + 3: put_str(s, "TURN x2"); return;
+    case PG_STEP * 4 + 0: if (v < 0) put_str(s, "REST"); else put_note(s, (uint32_t)v); return;
+    case PG_PAT * 4 + 1: put_str(put_int(s, v, 0), "%"); return;
+    case PG_CHAIN * 4 + 2: put_int(put_str(s, "x"), v, 0); return;
+    case PG_CHAIN * 4 + 3: if (chain_on) { put_str(s, v >= 2 ? "STEP" : "PASS"); return; } break;
     }
     put_int(s, v, 0);
 }
@@ -1221,9 +1355,7 @@ static void draw_head(void)
 {
     char s[24], *p = s;
     uint32_t k;
-    if (msg && (int32_t)(msg_until - fm1_ms) > 0) cv_text(6, 3, &FONT_S, msg, G_WARN);
-    else {
-        msg = 0;
+    {
         p = put_int(p, (int32_t)cur_slot + 1, 0);
         *p++ = ' ';
         for (k = 0; k < 12u && cur.name[k]; k++) *p++ = cur.name[k];
@@ -1444,6 +1576,8 @@ static void draw_take(void)                     /* the take recorder: state, tim
     uint32_t i, pos = 0;
     uint16_t c = tk.state == TS_PLAY ? G_LITE : tk.state == TS_STOP ? G_MID : G_WARN;
     cv_text(12, 28, &FONT_L, ST[tk.state], c);
+    p = put_int(put_str(s, "SLOT "), (int32_t)tk.slot + 1, 0);   /* the slot SAVE and SEL act on, always big */
+    cv_text(234 - text_w(&FONT_L, s), 28, &FONT_L, s, G_PALE);
     if (tk.state == TS_REC) pos = fm1_ms - tk.t0;
     else if (tk.state == TS_PLAY || tk.state == TS_DUB) pos = fm1_ms - tk.pass;
     p = put_secs(s, pos);
@@ -1456,7 +1590,8 @@ static void draw_take(void)                     /* the take recorder: state, tim
     cv_text(12, 88, &FONT_S, s, G_DIM);
     p = put_str(s, tk.once ? "ONCE" : "LOOP");
     if (tk.n + 2u >= TAKE_MAX) put_str(p, "   FULL");
-    cv_text(12, 106, &FONT_S, s, tk.n + 2u >= TAKE_MAX ? G_WARN : G_MID);
+    if (tk.state == TS_STOP && tk.n + 2u < TAKE_MAX) cv_text(6, 106, &FONT_S, "SEL LOAD  SAVE STORE  REC NEW", G_DIM);
+    else cv_text(12, 106, &FONT_S, s, tk.n + 2u >= TAKE_MAX ? G_WARN : G_MID);
     for (i = 0; i < TAKE_SLOTS; i++) {          /* the slots: filled = a take kept there; framed = K1's */
         int32_t x = 10 + 28 * (int32_t)i, y = 126;
         char n[2] = {(char)('1' + i), 0};
@@ -1487,7 +1622,8 @@ static void draw_knobs(void)                    /* the page's four: an arc, the 
         for (i = 0; i < 46u; i++) cv_rect(cx + ARC[i][0] - 1, cy + ARC[i][1] - 1, 3, 3, i < lit ? KNOB_C[k] : G_BOX);
         knob_text(page, k, v, s);
         text_c(cx - 30, 60, 178, s, G_PALE);
-        text_c(cx - 30, 60, 195, kn->name, G_MID);
+        text_c(cx - 30, 60, 195, page == PG_CHAIN && chain_on && k == 0u ? "NEXT" :
+                                 page == PG_CHAIN && chain_on && k == 3u ? "JUMP AT" : kn->name, G_MID);
     }
 }
 
@@ -1507,7 +1643,38 @@ static void draw_foot(void)
     if (tk.state != TS_STOP) {                  /* the recorder, on every page */
         static const char *const TS_FOOT[5] = {"", "ARM", "REC", "PLAY", "DUB"};
         text_r(234, 220, TS_FOOT[tk.state], tk.state == TS_PLAY ? G_LITE : G_WARN);
-    } else text_r(234, 220, grit ? "GRIT" : "CLN", G_DIM);
+    } else if (sq.mode == SEQ_STEP && sq.entry) text_r(234, 220, "ENTRY", G_WARN);   /* STEP mode, and the pattern */
+    else if (sq.mode == SEQ_CHAIN || chain_on) text_r(234, 220, "CHAIN", chain_on ? G_LITE : G_MID);
+    else if (sq.mode == SEQ_STEP || sq.playing) text_r(234, 220, "STEP", sq.playing ? G_LITE : G_MID);
+    else text_r(234, 220, grit ? "GRIT" : "CLN", G_DIM);
+}
+
+#include "gb1_chain.c"                         /* (CHAIN mode: after the drawing helpers and the recorder) */
+
+static void draw_toast(void)                    /* the message, in the big font over the page: up to 3 lines of 14 */
+{
+    char ln[3][16];
+    const char *m = msg;
+    uint32_t n = 0, k, i;
+    while (*m && n < 3u) {                      /* words to lines */
+        uint32_t len = 0, wl;
+        for (;;) {
+            while (*m == ' ') m++;
+            if (!*m) break;
+            for (wl = 0; m[wl] && m[wl] != ' '; wl++) ;
+            if (len && len + 1u + wl > 14u) break;
+            if (len) ln[n][len++] = ' ';
+            for (k = 0; k < wl && len < 14u; k++) ln[n][len++] = m[k];
+            m += wl;
+        }
+        ln[n][len] = 0;
+        if (!len) break;
+        n++;
+    }
+    if (!n) return;
+    cv_rect(2, 30, 236, 16 + 32 * (int32_t)n, G_WARN);
+    cv_rect(5, 33, 230, 10 + 32 * (int32_t)n, G_BG);
+    for (i = 0; i < n; i++) cv_text(8 + (224 - text_w(&FONT_L, ln[i])) / 2, 38 + 32 * (int32_t)i, &FONT_L, ln[i], G_PALE);
 }
 
 static void draw_scene(void)                    /* everything; the canvas keeps only its band */
@@ -1525,8 +1692,12 @@ static void draw_scene(void)                    /* everything; the canvas keeps 
     case PG_ARP: draw_arp(); break;
     case PG_PATCH: draw_patch(); break;
     case PG_TAKE: draw_take(); break;
+    case PG_CHAIN: draw_chain(); break;
+    case PG_STEP: draw_step(); break;
+    case PG_PAT: draw_pat(); break;
     default: draw_glo(); break;
     }
+    if (msg && (int32_t)(msg_until - fm1_ms) > 0) draw_toast();
     draw_knobs();
     draw_foot();
 }
@@ -1549,16 +1720,22 @@ static void app_main(void)
 {
     static const uint8_t PAGE_BTN[][3] = {      /* a button, its page, its second page (again) */
         {BTN_HOME, PG_CH1, PG_SWEEP}, {BTN_ENV, PG_CH2, PG_TUNE}, {BTN_EDIT, PG_WAVE, PG_DRAW},
-        {BTN_FX, PG_NOISE, PG_NOISE2}, {BTN_LFO, PG_MOD, PG_MOD}, {BTN_ARP, PG_ARP, PG_PATCH}, {BTN_GLO, PG_GLO, PG_GLO2},
-        {BTN_SEQ, PG_TAKE, PG_TAKE}};
-    uint32_t prev = 0, k, t_load = 0, t_tell = 0, t_last, frame_acc = 0, shown_v = 0, shown_m = 0;
+        {BTN_FX, PG_NOISE, PG_NOISE2}, {BTN_LFO, PG_MOD, PG_MOD}, {BTN_ARP, PG_ARP, PG_PATCH}, {BTN_GLO, PG_GLO, PG_GLO2}};
+    uint32_t prev = 0, k, t_load = 0, t_tell = 0, t_last, frame_acc = 0, shown_v = 0, shown_m = 0, rec_t = 0;
+    uint8_t seq_mod = 0, rec_long = 0, shown_mode = SEQ_RECORD;          /* SEQ used as a modifier (no page change); REC may become a long press */
     int32_t oct = 0;
     uint8_t held_key[27] = {0};
+    uint32_t sel_keys = 0;                      /* keys pressed while SEQ was held: selectors, never notes */
 
+#ifdef GB1_HOST
+    host_trig = getenv("GB_TRIG") != NULL;
+#endif
     gb_clock_init(&clk, FS);
     store_load();
     settings_init();
     tk_init();
+    sq_init();
+    chain_init();
     cur_bytes(told);
     told_slot = cur_slot;
     msg = "GB-1 " APP_VER;                      /* (the version, a moment at power-on) */
@@ -1572,6 +1749,8 @@ static void app_main(void)
         int32_t w;
         platform_poll();
         tk_run();                               /* (first: so what a key adds to an overdub is not played back now) */
+        sq_run();
+        chirp_run();
 
         base = (uint32_t)(53 + 12 * oct);       /* key 0 = F3 */
         keys = fm1_in.notes;
@@ -1579,12 +1758,22 @@ static void app_main(void)
         up = prev & ~keys;
         prev = keys;
         for (k = 0; k < 27u; k++) {
-            if (up >> k & 1u) { midi_send(0x80u, held_key[k], 0); tk_in(TK_OFF, held_key[k], 0); note_off(held_key[k]); }
+            if (up >> k & 1u && sel_keys >> k & 1u) sel_keys &= ~(1u << k);   /* (a selector let go: nothing) */
+            else if (up >> k & 1u) { midi_send(0x80u, held_key[k], 0); tk_in(TK_OFF, held_key[k], 0); note_off(held_key[k]); }
+            if (down >> k & 1u && (fm1_in.buttons >> BTN_SEQ & 1u)) {   /* SEQ held: the first 8 white keys pick 1..8 */
+                static const uint8_t WHITE[27] = {1, 0, 2, 0, 3, 0, 4, 5, 0, 6, 0, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                sel_keys |= 1u << k;
+                seq_mod = 1;
+                if (WHITE[k]) seq_key(WHITE[k] - 1u);
+                else chirp(CH_EMPTY);           /* (a black key, or past the 8th white one: not a selector) */
+                continue;
+            }
             if (down >> k & 1u) {
                 held_key[k] = (uint8_t)(base + k);
                 midi_send(0x90u, held_key[k], 127);
                 tk_in(TK_ON, held_key[k], 127);
                 note_on(held_key[k], 127);
+                sq_key(held_key[k], 100);       /* (step entry: 100, so an accent is louder) */
             }
             fm1_led_key(KEY_LED(k), keys >> k & 1u);
         }
@@ -1594,40 +1783,82 @@ static void app_main(void)
         if (b & (1u << BTN_OCT_UP) && oct < 3) oct++;
         for (k = 0; k < sizeof PAGE_BTN / sizeof PAGE_BTN[0]; k++)
             if (b & (1u << PAGE_BTN[k][0])) page = page == PAGE_BTN[k][1] ? PAGE_BTN[k][2] : PAGE_BTN[k][1];
-        if (b & (1u << BTN_SEL) && page == PG_TAKE)        /* the TAKE page: SEL loads K1's slot */
-            tk_say(tk_load(tk.slot) ? "NO TAKE THERE" : "TAKE LOADED");
+        if (b & (1u << BTN_SEQ)) seq_mod = 0;
+        if (rel & (1u << BTN_SEQ) && !seq_mod) {   /* SEQ let go: RECORD (TAKE) -> STEP -> PATTERN -> RECORD; from
+                                                   elsewhere, the mode's. (Held, with K1 turned: the take slot, below) */
+            page = page == PG_TAKE ? PG_CHAIN : page == PG_CHAIN ? PG_STEP : page == PG_STEP ? PG_PAT :
+                   page == PG_PAT ? PG_TAKE : sq.mode == SEQ_STEP ? PG_STEP : sq.mode == SEQ_CHAIN ? PG_CHAIN : PG_TAKE;
+            dirty = BANDS_ALL;
+        }
+        if (b & (1u << BTN_SEL) && page == PG_TAKE) tk_load_button();   /* the TAKE page: SEL loads K1's slot */
+        if (b & (1u << BTN_SEL) && page == PG_STEP) {      /* STEP: a rest in entry, else the next lane */
+            if (sq.entry) sq_rest();
+            else sq.lane = (uint8_t)((sq.lane + 1u) & 3u);
+        }
+        if (b & (1u << BTN_SEL) && page == PG_PAT) sq_load_button();
+        if (b & (1u << BTN_SEL) && page == PG_CHAIN) { if (chain_on) chn_jump_now(); else chn_insert(); }   /* PATTERN: K4's slot (empty: a new pattern) */
         if (b & (1u << BTN_SEL) && PAGE_CH[page] != -1) {   /* the page's channel on or off */
             uint32_t c = page_ch();
             cur.ch[c].on = !cur.ch[c].on;
             edited = 1;
             set_patch_live();
         }
-        if (b & (1u << BTN_REC)) tk_rec_button();
-        if (b & (1u << BTN_PLAY)) tk_play_button();
-        if (b & (1u << BTN_SAVE) && page == PG_TAKE) {   /* the take, to K1's slot */
-            uint32_t r = tk_save(tk.slot);
-            tk_say(!r ? "TAKE SAVED" : r == 6u ? "NO TAKE TO SAVE" : r == 7u ? "TAKE TOO LONG" : "SAVE FAILED");
-        } else if (b & (1u << BTN_SAVE)) {      /* the patch as the knobs left it, over its slot, and the settings */
+        if (page == PG_TAKE) sq.mode = SEQ_RECORD;   /* (the mode is the one of the sequencer page last shown) */
+        else if (page == PG_CHAIN) sq.mode = SEQ_CHAIN;
+        else if (page == PG_STEP || page == PG_PAT) sq.mode = SEQ_STEP;
+        if (sq.mode != shown_mode) {            /* a mode switch: said in big letters, chirped and reported */
+            shown_mode = sq.mode;
+            if (sq.mode == SEQ_RECORD) chain_stop();   /* (the looper needs its player back) */
+            if (sq.mode == SEQ_CHAIN && !chn.custom) chn_default();   /* (every take kept, as of now) */
+            tk_say(sq.mode == SEQ_STEP ? "STEP MODE" : sq.mode == SEQ_CHAIN ? "CHAIN MODE" : "RECORD MODE");
+            report(RP_MODE, sq.mode);
+        }
+        if (b & (1u << BTN_REC)) {
+            if (sq.mode == SEQ_STEP) sq_rec_button();
+            else if (sq.mode == SEQ_CHAIN) { if (page == PG_CHAIN) chn_delete(); }
+            else { rec_long = tk.state == TS_PLAY || tk.state == TS_DUB; rec_t = fm1_ms; tk_rec_button(); }
+        }
+        if (rec_long && !(fm1_in.buttons >> BTN_REC & 1u)) rec_long = 0;
+        if (rec_long && fm1_ms - rec_t >= 600u) { rec_long = 0; tk_rec_new(); }   /* REC held: a new take */
+        if (b & (1u << BTN_PLAY)) {
+            if (sq.mode == SEQ_STEP) sq_play_button();
+            else if (sq.mode == SEQ_CHAIN) chain_play_button();
+            else tk_play_button();
+        }
+        if (b & (1u << BTN_SAVE) && page == PG_CHAIN) chn_save_button();
+        else if (b & (1u << BTN_SAVE) && page == PG_STEP && sq.entry) sq_tie();
+        else if (b & (1u << BTN_SAVE) && (page == PG_STEP || page == PG_PAT)) sq_save_button();   /* to its slot */ else if (b & (1u << BTN_SAVE) && page == PG_TAKE) tk_save_button();   /* the take, to K1's slot (twice over one) */ else if (b & (1u << BTN_SAVE)) {      /* the patch as the knobs left it, over its slot, and the settings */
             pack(&cur, lib[cur_slot]);
-            msg = store_save() || settings_keep() ? "SAVE FAILED" : "SAVED";
-            msg_until = fm1_ms + 1500u;
+            msg = store_save() || settings_keep() ? "SAVE FAILED" : "PATCH SAVED";
+            msg_until = fm1_ms + TOAST_MS;
             edited = 0;
         }
         if (b & ~(1u << BTN_OCT_DOWN | 1u << BTN_OCT_UP)) dirty = BANDS_ALL;
         if (oct != ui_oct) { ui_oct = oct; dirty |= BAND_FOOT; }
 
         w = fm1_enc_take(ENC_PRESETS);
+        if (w && page == PG_CHAIN) { chn_bank(w); w = 0; }   /* (CHAIN: the chain slot, not the patch) */
         if (w) {
             int32_t s = slot_step(cur_slot, w);
             if (s >= 0) { tk_in(TK_SLOT, (uint32_t)s, 0); load_slot((uint32_t)s); }
             dirty = BANDS_ALL;
         }
         w = fm1_enc_take(ENC_SELECT);           /* the pages in a row */
-        if (w) { page = (uint32_t)((int32_t)page + (w > 0 ? 1 : -1) + NPAGE) % NPAGE; dirty = BANDS_ALL; }
+        if (w) {
+            page = (uint32_t)((int32_t)page + (w > 0 ? 1 : -1) + NPAGE) % NPAGE;
+            if (page == PG_TAKE) sq.mode = SEQ_RECORD;
+            else if (page == PG_STEP || page == PG_PAT) sq.mode = SEQ_STEP;
+            dirty = BANDS_ALL;
+        }
         w = fm1_enc_take(ENC_ALGORITHM);
         if (w) {
             int32_t d = w > 0 ? 1 : -1;
             if (page == PG_TAKE) tk_undo();
+            else if (page == PG_STEP) {         /* the cursor, round the pattern's length */
+                int32_t n = (int32_t)pat_len();
+                sq.cursor = (uint8_t)(((int32_t)sq.cursor + w % n + n) % n);
+            } else if (page == PG_PAT) sq_lane_slot(d);
+            else if (page == PG_CHAIN) chn_loop_toggle();
             else if (page == PG_TUNE) tune_ch = (uint32_t)((int32_t)tune_ch + w % 4 + 4) & 3u;
             else if (page == PG_DRAW) draw_pos = (uint32_t)((int32_t)draw_pos + w % 32 + 32) & 31u;
             else if (page == PG_WAVE) {
@@ -1647,6 +1878,17 @@ static void app_main(void)
         for (k = 0; k < 4u; k++) {              /* the page's knobs */
             const knob_t *kn = &KNOB[page][k];
             int32_t t = fm1_enc_take(ENC_KNOB1 + k), v, nv2;
+            if (t && k == 0u && (chain_on && (page == PG_CHAIN || (fm1_in.buttons >> BTN_SEQ & 1u)))) {
+                chn_queue(t);                   /* a chain playing: K1 on CHAIN, or SEQ held + K1 anywhere, queues next */
+                seq_mod = 1;
+                continue;
+            }
+            if (t && k == 0u && (fm1_in.buttons >> BTN_SEQ & 1u)) {   /* SEQ held + K1, any page: the take slot */
+                tk_knob_set(0, ((int32_t)tk.slot + t % 8 + 8) % 8 + 1);
+                tk_sayn("TAKE SLOT ", tk.slot + 1u, tk.used >> tk.slot & 1u ? " (KEPT)" : " (EMPTY)", 1500u);
+                seq_mod = 1;
+                continue;
+            }
             if (!t || !knob_live(page, k)) continue;
             v = knob_get(page, k);
             nv2 = clampi(v + t * kn->step, kn->lo, kn->hi);
@@ -1677,9 +1919,15 @@ static void app_main(void)
         fm1_led_key(BTN_ARP, page == PG_ARP || page == PG_PATCH);
         fm1_led_key(BTN_GLO, page == PG_GLO || page == PG_GLO2);
         fm1_led_key(BTN_SAVE, edited);
-        fm1_led_key(BTN_SEQ, page == PG_TAKE);
-        fm1_led_key(BTN_REC, tk.state == TS_REC || tk.state == TS_DUB || (tk.state == TS_ARMED && (fm1_ms >> 8 & 1u)));
-        fm1_led_key(BTN_PLAY, tk.state == TS_PLAY || tk.state == TS_DUB);
+        fm1_led_key(BTN_SEQ, page == PG_TAKE || page == PG_CHAIN || page == PG_STEP || page == PG_PAT);
+        if (sq.mode == SEQ_CHAIN) { fm1_led_key(BTN_REC, 0); fm1_led_key(BTN_PLAY, chain_on); }
+        else if (sq.mode == SEQ_STEP) {              /* STEP: REC lit in step entry, PLAY while the pattern plays */
+            fm1_led_key(BTN_REC, sq.entry);
+            fm1_led_key(BTN_PLAY, sq.playing);
+        } else {
+            fm1_led_key(BTN_REC, tk.state == TS_REC || tk.state == TS_DUB || (tk.state == TS_ARMED && (fm1_ms >> 8 & 1u)));
+            fm1_led_key(BTN_PLAY, tk.state == TS_PLAY || tk.state == TS_DUB);
+        }
         cc_out_poll();
         for (m = 0, k = 0; k < nv; k++) m |= (uint32_t)vo[k].gate << k | (uint32_t)!vo[k].idle << (k + 8u);
         if (m != shown_v) { shown_v = m; dirty |= BAND_FOOT; }
@@ -1693,8 +1941,8 @@ static void app_main(void)
                 load_ticks = 0;
                 if (page == PG_GLO) dirty |= 0x06u;
             }
-            if (page == PG_TAKE && tk.state != TS_STOP) dirty |= 0x02u;   /* (the time, ten times a second) */
-            if (msg && (int32_t)(msg_until - fm1_ms) <= 0) dirty |= 1u;
+            if ((page == PG_TAKE || page == PG_CHAIN) && tk.state != TS_STOP) dirty |= 0x02u;   /* (the time, ten times a second) */
+            if (msg && (int32_t)(msg_until - fm1_ms) <= 0) { msg = 0; dirty |= 0x07u; }   /* (the toast goes) */
         }
         draw_band();
     }

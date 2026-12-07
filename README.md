@@ -3,8 +3,8 @@
 **A Game Boy (DMG) sound chip you play as a synth, in the browser and on the M-VAVE FM-1.**
 
 GB-1 emulates the original Game Boy's audio unit (the APU) and turns it into a "pick a patch, play it on the keys"
-chip synth, in the spirit of putchdev's OPN-1 and SID-1 firmwares for the M-VAVE FM-1. It is not a tracker or a
-groovebox. The web version is the sound-design prototype, and later the patch manager; the FM-1 firmware
+chip synth, in the spirit of putchdev's OPN-1 and SID-1 firmwares for the M-VAVE FM-1. Since 0.3 it also strings your
+recorded takes into songs (CHAIN) and has a small four-lane step sequencer (STEP). The web version is the sound-design prototype, and later the patch manager; the FM-1 firmware
 (`firmware/`, [below](#fm-1-firmware)) runs the same chip and driver, ported to integer C.
 
 By [Amy (DjRaptorG)](https://github.com/DjRaptorG) for [Rai](https://github.com/tsali).
@@ -93,10 +93,178 @@ A performance recorder and looper, the same on the page and on the FM-1 (`js/rec
 - Playback goes through the same voices as the keys, so you can play over it.
 - The page keeps 8 takes in this browser (localStorage) and exports and imports them as JSON. The FM-1 keeps 8
   takes in flash.
+- **REC while a take loops is an overdub**, and GB-1 says so (OVERDUB, big). To start a fresh take instead, **hold
+  REC** for 0.6 s while it loops (the page: **NEW TAKE**): the overdub just begun is dropped, playback stops and REC is
+  armed.
+- **SAVE over a slot that already holds a take asks first**: "OVERWRITE TAKE 3? SAVE AGAIN", with a ticking sound.
+  Only a second SAVE within 3 s saves. An empty slot saves at once. **Clearing a slot** asks the same way (FM-1: turn
+  K4, CLEAR, twice; the page: CLEAR SLOT twice).
+- Every message names the slot: TAKE 3 SAVED, TAKE 3 LOADED, SLOT 3 EMPTY, SLOT 3 CLEARED.
+- The TAKE page always shows **SLOT n** in big letters, and when idle the hint **SEL LOAD  SAVE STORE  REC NEW**.
+  The take slot can be picked from any page: **hold SEQ and turn K1**, or hold SEQ and press one of the first 8
+  white keys (from the left: F G A B C D E F = slots 1 to 8).
+
+### Confirmations
+
+Every take, chain and step action is confirmed three ways, so nothing depends on reading small text:
+
+- **A toast in the big font** over the page for 2.5 s, with the slot number (TAKE 3 SAVED).
+- **A chirp**, played by GB-1's own sound chip (an APU of its own, at half the voices' level, so it is heard over
+  playback). On the FM-1 they follow LOCAL (LOCAL OFF: silent there; the page plays its own). Turn them off on the FM-1
+  with GLO, GLO again (MASTER page), K4 CHIRPS; on the page with the CHIRPS box.
+
+| Chirp | Sounds like | Means |
+| --- | --- | --- |
+| SAVED | two notes going up | saved; a chain step added |
+| LOADED | one note sliding up | loaded |
+| EMPTY | a low buzz | that slot is empty; nothing to save; a chain step skipped |
+| TICK | a short tick, every 0.3 s | a question waits (press again to do it); a knob detent when queueing |
+| CLEARED | a note dropping an octave | slot cleared; chain step deleted |
+| ERROR | three notes falling | it failed (flash, a damaged slot, not allowed now) |
+| RECORD | two low knocks | RECORD mode |
+| CHAIN | four notes swinging | CHAIN mode |
+| STEP | four quick notes running up | STEP mode |
+
+- **A report on MIDI channel 16**, a control change whose number says what happened and whose value says where, so a
+  computer can log it. The page shows the FM-1's reports in its FM-1 box.
+
+| CC | Value | Report |
+| --- | --- | --- |
+| 0x08 (8) | step 1..16, 0 none | CHAIN: the step queued to play next |
+| 0x09 (9) | step | CHAIN: jumped to this step |
+| 0x0C (12) | 1 / 0 | CHAIN started / stopped |
+| 0x0D (13) | step | CHAIN: this step began |
+| 0x0E (14) | take slot | CHAIN: step skipped, its slot is empty |
+| 0x0F to 0x13 (15 to 19) | chain slot 1..4 | CHAIN saved, loaded, empty, overwrite asked, error |
+| 0x14 to 0x1A (20 to 26) | take slot 1..8 | TAKE saved, loaded, empty (0: nothing to save), overwrite asked, clear asked, cleared, error |
+| 0x20 to 0x24 (32 to 36) | pattern slot 1..8 | PATTERN saved, loaded, empty, overwrite asked, error |
+| 0x25 (37) | 0 RECORD, 1 STEP, 2 CHAIN | the mode changed |
+| 0x26 (38) | 0 stop, 1 armed, 2 rec, 3 play, 4 overdub | the recorder's state changed |
+| 0x27 (39) | bit 0 playing, bit 1 step entry | the pattern's state changed |
+
+## CHAIN mode
+
+CHAIN plays your saved takes one after another, as a song: take 1, then take 2, then take 3, and round again (LOOP)
+or once through (ONCE). It is made for performing.
+
+- A chain has up to **16 steps**. Each step is a **take slot (1 to 8)** and how many times it plays, its **repeats
+  (1 to 16)**: step 1 x4, step 2 x2, steps 3 to 5 x1.
+- Until you edit one, the chain is **every slot that holds a take, in order, once each, looping**.
+- Each take plays as the recorder plays it, with its own patch. Its own LOOP / ONCE does not count here; each repeat
+  is one pass. The next take starts at the very millisecond the last one ends: no gap, no overlap (the old take's
+  notes end, then the new one's begin), no drift.
+- A step whose slot is empty is skipped, with the low buzz.
+- You can play live over the chain.
+- **Live next step.** While a chain plays, turn **K1** on the CHAIN page, or **hold SEQ and turn K1** on any page, or
+  **hold SEQ and press a white key** (the first 8 from the left are steps 1 to 8): that step plays next. It shows as
+  **NEXT 5** in big letters and ticks once per detent. Choosing the step that would come next anyway clears it. The
+  jump happens at the end of the take's current **pass** (the default: its remaining repeats are skipped) or at the
+  end of the **step** (after all its repeats); turn K4 while playing to choose (JUMP AT PASS / STEP). **SEL** jumps
+  now: the hanging notes end and the step starts on the next audio buffer. Then the chain goes on in its stored order
+  from there. Live jumps never change the stored chain.
+- While SEQ is held the keys only pick steps (or take slots when no chain plays): they do not sound, and they are
+  not recorded. Let go of SEQ and they play again. SEQ used this way does not change the page.
+- **4 chains** are kept in flash (and 4 in the page), each with a CRC: a damaged one is never loaded.
+
+On the FM-1, the CHAIN page:
+
+| Control | What it does |
+| --- | --- |
+| K1 | stopped: the cursor (a step). Playing: NEXT, the step queued to play next |
+| K2 | the cursor step's take slot |
+| K3 | its repeats |
+| K4 | stopped: the chain's length (new steps take the slot after the last one). Playing: JUMP AT PASS / STEP |
+| SEL | stopped: insert a copy of the cursor step after it. Playing: jump now |
+| REC | delete the cursor step (in CHAIN mode, on this page) |
+| ALGORITHM | LOOP / ONCE |
+| PRESETS | the chain slot, 1 to 4: it loads at once (an empty slot gives the default chain) |
+| SAVE | keep the chain in its slot (over a kept chain: asks first, SAVE again) |
+| PLAY | start / stop the chain |
+
+Starting a chain replaces the take in memory. If that take was never saved, PLAY asks first ("TAKE NOT SAVED! PLAY
+AGAIN TO DROP IT"). Going back to RECORD mode stops the chain.
+
+### How to chain your takes (FM-1), by sound
+
+Each step: what to press, then what you hear and see.
+
+1. **Record take A.** Press **REC** (its light blinks). Play. Press **REC** again: the take loops.
+2. **Save it in slot 1.** Press **SEQ**: the TAKE page, with big "SLOT 1" (GB-1 starts in RECORD mode, so no mode sound yet). Press
+   **SAVE**: two notes going up, "TAKE 1 SAVED". (If you hear ticking and see "OVERWRITE TAKE 1? SAVE AGAIN", the slot
+   already holds a take: press **SAVE** again within 3 seconds to replace it, or wait for the ticking to stop to keep
+   it.)
+3. **Record take B and save it in slot 2.** Turn **K1** one click right: "SLOT 2". Hold **REC** until you hear two low knocks and see "NEW TAKE: ARMED" (or press PLAY to stop, then REC). Play take B, press **REC**, then
+   **SAVE**: two notes up, "TAKE 2 SAVED".
+4. **Go to CHAIN.** Press **SEQ** once more: four swinging notes, big "CHAIN MODE". The chain is already "1 2".
+5. **Play it.** Press **PLAY**: take 1, then take 2, round and round. Press **PLAY** again to stop.
+6. **Make take 1 play four times.** With the chain stopped, K1 picks the step (big frame on step 1), turn **K3** to
+   x4.
+7. **Keep it.** Press **SAVE**: two notes up, "CHAIN 1 SAVED".
+8. **Perform.** While it plays, hold **SEQ** and press the 2nd white key: a tick, "NEXT: 2". At the end of the pass
+   step 2 plays. Press **SEL** to jump at once.
+
+## STEP mode
+
+A small step sequencer for the four channels.
+
+- A pattern is **16 to 64 steps** (1 to 64, in pages of 16) in **four lanes**: pulse 1, pulse 2, wave, noise. Each
+  step is a **note, a rest, or a tie**, with a **velocity** and an **accent** (plays at velocity 127). Per pattern:
+  **tempo** (40 to 300 BPM, steps are 16ths), **swing** (50 to 75 %: where the off-beat 16th falls; 50 is straight)
+  and **length**.
+- **AUTHENTIC:** lane n drives the APU's channel n with the patch playing's settings for that channel (duty, envelope,
+  wave, noise), whether or not the patch has that channel on. The keys share the channels with the pattern.
+- **POLY:** lanes 1 to 3 each play a library slot (or the patch playing) on a voice of their own; **lane 4 is noise
+  drums**: the note's name picks a factory drum: **C, C# KICK; D, D#, E SNARE; F to G# NOISE HAT; A to B TOM** (so
+  C2 kick, D2 snare, F#2 hat, A2 tom, as in General MIDI).
+- A **tie** keeps the note before it sounding; tied to another note, it slides there without a new attack. A note
+  ends at the next step that is not a tie.
+- **Timing** is counted in samples: step k falls at start + floor(k x 44100 x 15 / BPM) (the page: its sample rate),
+  kept exactly, plus the swing on odd steps, so a pattern never drifts. On the FM-1 the notes are queued two audio
+  buffers early and applied at their very sample.
+- **MIDI out:** lane n's notes on channel n (1 to 4), as they sound, also with LOCAL OFF. MIDI clock (24 a beat,
+  START, STOP) while it plays, unless CLOCK is off (GLO, GLO again, K3).
+- 8 patterns in flash (and 8 in the page), each with a CRC.
+
+On the FM-1: SEQ from the CHAIN page gives the STEP page, SEQ again its PATTERN page.
+
+| Control | STEP page | PATTERN page |
+| --- | --- | --- |
+| K1 | NOTE (turn left past the lowest: REST) | TEMPO |
+| K2 | VELOCITY | SWING |
+| K3 | ACCENT | LENGTH |
+| K4 | TIE | the pattern slot (1 to 8) |
+| ALGORITHM | the cursor | the armed lane's patch slot (POLY, lanes 1 to 3) |
+| SEL | the next lane; in step entry: a REST | load the slot (empty: a new pattern) |
+| SAVE | keep the pattern; in step entry: a TIE | keep the pattern (over a kept one: asks first) |
+| REC | step entry on / off: the keys (and MIDI notes) write notes and move on | |
+| PLAY | start / stop the pattern | |
+
+The screen shows the lane, the grid of the cursor's page (a block per note, a bar for a tie, a dot for a rest),
+the cursor, the playhead and the tempo. The page has a clickable grid with page tabs: click a step to move there,
+again to switch it on or off; ENTRY makes the keys write notes; Backspace or [ rests, ] ties, Space plays.
+
+### Pattern frame
+
+528 bytes, the same on the FM-1 and in the page (`js/sequencer.js`, `firmware/src/gb1_step.c`); the page's pattern
+files carry them as hex (`bytes`) beside readable fields.
+
+| Byte | Contents |
+| --- | --- |
+| 0 to 3 | "GB1P" |
+| 4 | format version, 1 |
+| 5 | length, 1 to 64 steps |
+| 6, 7 | tempo, 40 to 300 BPM, little endian |
+| 8 | swing, 50 to 75 |
+| 9 to 11 | POLY: lanes 1 to 3's library slot (0 to 127), 255 = the patch playing |
+| 12 to 15 | CRC-32 (little endian) of all 528 bytes with these four as 0 |
+| 16 to 527 | the steps, lane by lane, 64 each, 2 bytes a step: tie << 7 or the note; accent << 7 or the velocity (0 = rest) |
+
+A chain is 44 bytes: "GB1C", version 1, steps, once, jump at (0 pass, 1 step), the 16 slots, the 16 repeats, and a
+CRC-32 of bytes 4 to 39.
 
 ### Playing the web synth from the FM-1
 
-With GB-1 0.2 on an FM-1 connected over USB, the page picks the port named like an FM-1 as its MIDI input by itself
+With GB-1 0.2 or later on an FM-1 connected over USB, the page picks the port named like an FM-1 as its MIDI input by itself
 and shows "FM-1 connected". The FM-1's keys play the page (MIDI notes on channel 1), and its knobs edit the page's
 patch: the knobs that have a CC in the map below send it as they turn, and every other edit reaches the page
 through the channel 16 protocol (the FM-1 says its patch changed with `3C`, the page reads it with `5D`). To hear
@@ -241,11 +409,20 @@ drums, sweep effects and a POLY pad.
 
 ```sh
 node tests/recorder.test.mjs   # the recorder: timing, overdub and undo, once, a full take, JSON round trip
+node tests/seq.test.mjs        # CHAIN, STEP, the two-press confirm, REC held for a new take, the chirps
 node tests/install.test.mjs    # the install page's logic against a simulated FM-1 on mocked WebMIDI ports
 ```
 
+`tests/seq.test.mjs` checks chain boundaries to the millisecond (no gap, no overlap), repeats, LOOP and ONCE, empty
+slots skipped, the live queue applied at the end of the pass or of the step, replaced and cleared, jump now (the
+hanging notes end first), the stored chain untouched, the 44-byte chain and 528-byte pattern frames round trip and
+refuse damaged data; step times at 44.1 and 48 kHz from 40 to 300 BPM with swing over 20,000 steps (no drift),
+rest, tie and accent, length 20 as two pages, the lanes in AUTHENTIC (lane 2 on CH2 of voice 0, at its sample) and
+POLY (a lane's own patch, lane 4's SNARE); and that every chirp sounds on its own APU and is silent when off.
+
 `window.gb1` in the page is a small automation and debug hook (`gb1.noteOn(60)`, `gb1.selectPatch('KICK')`,
-`gb1.setMode('poly', 6)`, `gb1.state()`, `gb1.recorder`, `gb1.midi(0xB0, 70, 96)`).
+`gb1.setMode('poly', 6)`, `gb1.state()`, `gb1.recorder`, `gb1.chain`, `gb1.seq()`, `gb1.setSeqMode('step')`,
+`gb1.midi(0xB0, 70, 96)`).
 
 ## Files
 
@@ -254,7 +431,10 @@ node tests/install.test.mjs    # the install page's logic against a simulated FM
 | `index.html`, `css/style.css` | the page |
 | `install.html`, `css/install.css`, `js/install-page.js`, `js/gb1install.js` | the web installer |
 | `js/vendor/fm1ota.js`, `js/vendor/fm1pkg.js` | the FM-1 update protocol over WebMIDI and the package reader (Felucca, GPL-3.0, unmodified) |
-| `js/recorder.js` | the take recorder |
+| `js/recorder.js` | the take recorder, and the two-press Confirm |
+| `js/chain.js` | CHAIN mode: the chain player and its 44-byte frame |
+| `js/sequencer.js` | STEP mode: the pattern frame and the step clock |
+| `js/chirps.js` | the confirmation chirps |
 | `firmware/releases/` | the released packages, served to the web installer |
 | `firmware/stock/` | M-VAVE's FM-1 V15 recovery image (Apache-2.0, unmodified) for "Restore stock" |
 | `js/apu.js` | the DMG APU core (pure, portable) |
@@ -268,11 +448,12 @@ node tests/install.test.mjs    # the install page's logic against a simulated FM
 
 ## FM-1 firmware
 
-Version 0.2. Version 0.1 ran on a real FM-1 (flash chip 0xB36014): the sound, the keys and patch select, editing
-and SAVE, a saved patch surviving a power cycle, and the AUTHENTIC and POLY modes all worked. 0.2 adds the take
-recorder, MIDI out for playing the web synth, LOCAL OFF and a fix for a thump in the web synth; those pass every
-test that runs on a computer but **have not yet been tried on hardware**. The GLOBAL page's audio load figure has
-not been read on hardware yet either.
+Version 0.3. Version 0.1 ran on a real FM-1 (flash chip 0xB36014): the sound, the keys and patch select, editing
+and SAVE, a saved patch surviving a power cycle, and the AUTHENTIC and POLY modes all worked. 0.2's take recorder
+was then tried on hardware too: record, overdub, save, a power cycle, load and playback all worked. 0.3 adds CHAIN
+mode, STEP mode, the overwrite and clear confirmations, the big toasts, the chirps and the channel 16 reports; those
+pass every test that runs on a computer but **have not yet been tried on hardware**. The GLOBAL page's audio load
+figure has not been read on hardware yet either.
 
 ### What it is
 
@@ -315,15 +496,18 @@ Deliberate differences from the web version:
 | FX | NOISE: volume, envelope, clock shift, divisor. Again: NOISE 2: 7-bit, key tracking, length, pan |
 | LFO | MOD: vibrato depth, rate, delay, portamento |
 | ARP | ARP: speed and notes 2 to 4 (ALGORITHM: off or 1 to 4 notes). Again: PATCH: note 1, velocity, legato, type |
-| GLO | GLOBAL: mode (AUTH / POLY), voices, grit, bend range, and the audio load. Again: MASTER (NR50) and LOCAL (OFF: silent, MIDI out only) |
-| SEL | turns the page's channel on or off. On TAKE: loads the take in K1's slot |
+| GLO | GLOBAL: mode (AUTH / POLY), voices, grit, bend range, and the audio load. Again: MASTER (NR50), LOCAL (OFF: silent, MIDI out only), CLOCK (MIDI clock out while a pattern plays) and CHIRPS |
+| SEL | turns the page's channel on or off. On TAKE: loads the take in K1's slot. On CHAIN and STEP: see [CHAIN mode](#chain-mode), [STEP mode](#step-mode) |
 | SELECT | steps through the pages |
-| REC | arm, record, overdub (see [Recording](#recording)); its LED blinks when armed, lights while recording |
-| PLAY | play or stop the take; its LED lights while it plays |
-| SEQ | TAKE: the recorder's state, time, events and the 8 slots. K1 the slot, K2 LOOP / ONCE, SAVE keeps the take in the slot, SEL loads it, ALGORITHM undoes the last overdub |
+| REC | RECORD mode: arm, record, overdub (see [Recording](#recording)); held 0.6 s while a take loops: a new take. Its LED blinks when armed, lights while recording. STEP mode: step entry. CHAIN page: delete the cursor step |
+| PLAY | RECORD mode: play or stop the take. CHAIN mode: the chain. STEP mode: the pattern. Its LED lights while it plays |
+| SEQ | the modes, each with its sound and big name: RECORD (the TAKE page) -> CHAIN -> STEP -> PATTERN -> RECORD; from any other page, back to the mode's page. The mode is the one of the sequencer page last shown. SEQ acts when let go, and not at all if it was held to pick something |
+| SEQ held | + K1, or + one of the first 8 white keys (F G A B C D E F from the left): a chain playing queues that step next; else it picks the take slot. The keys do not sound while SEQ is held |
+| TAKE page | big SLOT n and the recorder's state, time, events and the 8 slots. K1 the slot, K2 LOOP / ONCE, K4 CLEAR (turn twice), SAVE keeps the take in the slot (twice over a kept one), SEL loads it, ALGORITHM undoes the last overdub |
 
 PLAY no longer means all notes off (it did in 0.1); MIDI CC 120 or 123 still silences everything. The footer shows
-ARM, REC, PLAY or DUB on every page while the recorder runs.
+ARM, REC, PLAY or DUB on every page while the recorder runs, else CHAIN or STEP in those modes (ENTRY in step
+entry). Messages appear in the big font over the page for 2.5 s.
 
 ### MIDI
 
@@ -338,7 +522,9 @@ CC in the map as that CC on channel 1, at most one every 2 ms: PULSE 1 and 2 DUT
 SWEEP SHIFT (75, its size), RELEASE (72), MOD DEPTH and RATE (77, 78), PORTA up to 63 (5), ARP SPEED (79), WAVE
 LEVEL (81), NOISE SHIFT (82), 7-BIT (83) and MASTER (7). Each value is chosen so the map's scaling gives the knob's
 value back. Every other edit reaches a page through `3C` below. On channel 16 it also sends `28 s` when the slot
-changes, and the replies below.
+changes, the replies below, and the action reports in [Confirmations](#confirmations). A pattern's lanes go out on
+channels 1 to 4, and MIDI clock while it plays (see [STEP mode](#step-mode)); a chain's takes play out on channel 1
+as a take does.
 
 ### Patch transfer (channel 16 CCs, no SysEx)
 
@@ -360,11 +546,20 @@ The FM-1 sends `3C s` when the patch playing changes on the FM-1 itself (PRESETS
 at most every 200 ms. Whatever frame it takes, it first makes safe exactly as the page's `normalizePatch` would.
 A slot is empty when its first byte is 0.
 
-The library lives at flash 0xB0000 to 0xB4000, past OPN-1's (0x97000) and SID-1's (0xA7000 to 0xB0000) stores,
-so switching between the three keeps all their patches. The 8 take slots are 8 KiB each at 0xB4000 to 0xC4000, a
-header (with a CRC) written last, so a save cut short reads as an empty slot. That area is inside the region other
-Felucca-platform firmwares may use for their own data, so installing another firmware can overwrite saved takes;
-a damaged take is never loaded.
+### Flash map
+
+| Flash | What | Kept as |
+| --- | --- | --- |
+| 0xB0000 to 0xB4000 | the patch library (128 slots) and the settings | a header with a CRC, written last |
+| 0xB4000 to 0xC4000 | 8 take slots, 8 KiB each | a header with a CRC, written last |
+| 0xC4000 to 0xCC000 | 8 STEP patterns, 4 KiB each | the 528-byte frame, its header (with its CRC) written last |
+| 0xCC000 to 0xD0000 | 4 chains, 4 KiB each | the 44-byte frame with its CRC, the magic written last |
+
+The library sits past OPN-1's (0x97000) and SID-1's (0xA7000 to 0xB0000) stores, so switching between the three keeps
+all their patches. A save cut short reads as an empty slot, and damaged data (a wrong CRC or a value out of range)
+is never loaded. The takes, patterns and chains are inside the region other Felucca-platform firmwares may use for
+their own data, so installing another firmware can overwrite them. Erasing a 4 KiB sector stops the sound for a
+moment, so a save drops out briefly; a pattern or chain keeps its timing across it.
 
 ### Identity
 
@@ -403,7 +598,7 @@ GB-1 project folder:
 
 1. Get the project: **Code > Download ZIP** on GitHub and unzip it, or
    `git clone https://github.com/DjRaptorG/gb-1.git`.
-2. The package is in the project as `firmware/releases/gb1-0.2.fwsc`, and attached to the
+2. The package is in the project as `firmware/releases/gb1-0.3.fwsc`, and attached to the
    [latest release](https://github.com/DjRaptorG/gb-1/releases/latest).
 
 Close anything else that talks to the FM-1 over MIDI first, including the GB-1 pages and any DAW. On Windows only
@@ -414,7 +609,7 @@ Open Command Prompt in the project folder and run:
 
 ```bat
 py -m pip install mido python-rtmidi
-py tools\fm1_install.py firmware\releases\gb1-0.2.fwsc
+py tools\fm1_install.py firmware\releases\gb1-0.3.fwsc
 ```
 
 **macOS.** Install Python from [python.org](https://www.python.org/downloads/) (or `brew install python`). Open
@@ -423,14 +618,14 @@ Terminal in the project folder and run:
 ```sh
 python3 -m venv ~/.venv/fm1
 ~/.venv/fm1/bin/pip install mido python-rtmidi
-~/.venv/fm1/bin/python tools/fm1_install.py firmware/releases/gb1-0.2.fwsc
+~/.venv/fm1/bin/python tools/fm1_install.py firmware/releases/gb1-0.3.fwsc
 ```
 
 **Linux.** On Debian or Ubuntu:
 
 ```sh
 sudo apt install python3-mido python3-rtmidi
-python3 tools/fm1_install.py firmware/releases/gb1-0.2.fwsc
+python3 tools/fm1_install.py firmware/releases/gb1-0.3.fwsc
 ```
 
 On other distributions, use the macOS commands (Python's `venv` module may be a separate package).
@@ -454,9 +649,29 @@ and 16).
    (`firmware/src/gb_apu.c`, `gb1.c`, `tests/fw/`).
 3. **FM-1 firmware:** 0.1 played on a real FM-1. 0.2: the take recorder, MIDI out and LOCAL OFF to play the web
    synth from the FM-1, the page following the FM-1's patch, and the web installer.
-4. **0.3:** a STEP mode beside the recorder (SEQ switching RECORD / STEP): 16 to 64 steps, four lanes for the four
-   channels, note, rest, tie and accent per step, tempo and swing, 8 patterns in flash, and the same in the page
-   with a clickable grid.
+4. **0.3:** CHAIN mode (the saved takes as a song, with live next-step control), STEP mode (four lanes, 16 to 64
+   steps), confirmations you can hear and read big. Built and tested on a computer; to be tried on hardware.
+
+## Release notes
+
+### 0.3 (not yet tried on hardware)
+
+- **CHAIN mode**: the take slots played in a row, up to 16 steps of a slot and 1 to 16 repeats, LOOP or ONCE,
+  seamless to the millisecond; live next step (K1, or SEQ held with K1 or a white key), jumping at the end of the
+  pass or the step, or at once with SEL; 4 chains in flash. The page has the same, with NEXT buttons and JUMP NOW.
+- **STEP mode**: four lanes on the four channels (AUTHENTIC) or on patches and drums (POLY), notes, rests, ties,
+  velocity and accent, 40 to 300 BPM with swing, 1 to 64 steps; timed to the sample; lane n out on MIDI channel n,
+  MIDI clock; 8 patterns in flash. The page has a clickable grid.
+- **Safer takes**: SAVE over a kept take and CLEAR ask first (press again within 3 s); messages name the slot; the
+  TAKE page shows SLOT n big and a hint; the take slot can be picked from any page (SEQ held + K1 or a white key);
+  OVERDUB is said; REC held starts a new take.
+- **Confirmations**: big 2.5 s toasts, chirps from the sound chip (CHIRPS to turn off), and channel 16 reports.
+- SEQ now changes page when let go, so it can be held as a modifier.
+- 0.2 (the previous release) stays installable from the web installer.
+
+### 0.2 (its take recorder tried on hardware)
+
+The take recorder, MIDI out to play the web synth, LOCAL OFF, the web installer.
 
 ## Credits
 

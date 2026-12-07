@@ -13,6 +13,8 @@ echo "== js (tests/apu.test.mjs)"
 node tests/apu.test.mjs | tail -1
 echo "== web recorder (tests/recorder.test.mjs)"
 node tests/recorder.test.mjs | tail -1
+echo "== web STEP, CHAIN, confirmations, chirps (tests/seq.test.mjs)"
+node tests/seq.test.mjs | tail -1
 echo "== web installer (tests/install.test.mjs)"
 node tests/install.test.mjs | tail -1
 echo "== C core and driver (tests/fw/apu_test.c)"
@@ -24,3 +26,5 @@ echo "== page protocol (tests/fw/library_test.py)"
 python3 tests/fw/library_test.py
 echo "== take recorder and MIDI out (tests/fw/take_test.py)"
 python3 tests/fw/take_test.py
+echo "== CHAIN, TAKE confirmations, STEP (tests/fw/seq_test.py)"
+python3 tests/fw/seq_test.py

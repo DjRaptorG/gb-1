@@ -21,6 +21,8 @@ export class Recorder {
     this.t0 = 0; this.pass = 0; this.ip = 0; this.params = false; this.snap = null;
     this.pbHeld = new Set(); this.liveHeld = new Set();
     this.full = false;
+    this.unsaved = false;   // recorded, overdubbed or undone since it was saved or loaded
+    this.chainHook = null;  // (now) => bool: a chain plays (js/chain.js); at a take's end it sets up the next pass
   }
 
   _set(s) { this.state = s; if (this.sink.state) this.sink.state(this); }
@@ -63,6 +65,7 @@ export class Recorder {
 
   _endRec(now, play) {
     this.len = Math.max(1, now - this.t0);
+    this.unsaved = true;
     this._closeHeld(this.len);
     if (play) this._startPlay(now); else this._stop();
   }
@@ -70,6 +73,7 @@ export class Recorder {
   _endDub(now, play) {
     const pos = now - this.pass;
     this._closeHeld(Math.min(pos, this.len));
+    this.unsaved = true;
     this._set(ST.PLAY);
     if (!play) this._stop();
   }
@@ -133,12 +137,29 @@ export class Recorder {
       if (pos < this.len) return;
       this._release();
       if (this.state === ST.DUB) this._closeHeld(this.len);
+      if (this.chainHook) { if (this.chainHook(now)) continue; return; }   // a chain: its next pass, seamless
       if (this.once) { if (this.state === ST.DUB) this._endDub(now, false); else this._stop(); return; }
       this.pass += this.len;
       if (now - this.pass >= this.len) this.pass = now;
       this.ip = 0;
       this._restore();
     }
+  }
+
+  /** REC held while a take loops: a new take instead of an overdub. The layer just begun goes, playback stops,
+   *  REC arms. Returns false when there was nothing looping. */
+  recNew(now) {
+    if (this.state === ST.DUB) { this._endDub(now, false); this._dropTop(); }
+    else if (this.state === ST.PLAY) this._stop();
+    else return false;
+    this._set(ST.ARMED);
+    return true;
+  }
+
+  _dropTop() {
+    this.events = this.events.filter((e) => e.layer !== this.top);
+    this.params = this.events.some((e) => e.type >= EV.SLOT);
+    if (this.top) this.top--;
   }
 
   /** The last overdub layer goes. Returns false when there is none (or while recording). */
@@ -169,14 +190,32 @@ export class Recorder {
 
   /** Load a take (from toJSON). Throws on a file that is not one. Stops playback first. */
   load(obj) {
-    if (!obj || obj.format !== 'gb1-take' || !Array.isArray(obj.events) || !(obj.len > 0)) throw new Error('not a GB-1 take');
     if (this.state === ST.REC || this.state === ST.DUB) throw new Error('recording');
+    this.read(obj, false);
+  }
+
+  /** The take in, as load() does; chain: as a chain's next step, playback and state left as they are. */
+  read(obj, chain) {
+    if (!obj || obj.format !== 'gb1-take' || !Array.isArray(obj.events) || !(obj.len > 0)) throw new Error('not a GB-1 take');
     const ev = obj.events.slice(0, TAKE_MAX).map(([t, type, a, b]) => ({ t: Math.max(0, Math.floor(+t) || 0), type: +type, a, b, layer: 0 }))
       .filter((e) => e.type >= EV.ON && e.type <= EV.PATCH).sort((x, y) => x.t - y.t);
-    this._stop();
-    this.events = ev; this.len = Math.max(+obj.len, ev.length ? ev[ev.length - 1].t + 1 : 1);
+    if (!chain) this._stop();
+    this.events = ev; this.ip = 0; this.unsaved = false; this.len = Math.max(+obj.len, ev.length ? ev[ev.length - 1].t + 1 : 1);
     this.once = !!obj.once; this.snap = obj.snap ?? null; this.top = 0; this.full = false;
     this.params = ev.some((e) => e.type >= EV.SLOT);
     if (this.sink.state) this.sink.state(this);
   }
+}
+
+/** Two presses for anything that overwrites or empties a kept slot: ask(what, slot, now) is false the first time
+ *  (ask the question) and true for the same question again within `ms` (do it). Same as the firmware's confirmed(). */
+export class Confirm {
+  constructor(ms = 3000) { this.ms = ms; this.what = null; this.slot = -1; this.until = 0; }
+  ask(what, slot, now) {
+    if (this.what === what && this.slot === slot && now < this.until) { this.what = null; return true; }
+    this.what = what; this.slot = slot; this.until = now + this.ms;
+    return false;
+  }
+  waiting(now) { return this.what !== null && now < this.until; }
+  cancel() { this.what = null; }
 }

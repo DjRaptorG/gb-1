@@ -48,6 +48,7 @@
           <select id="voices"><option>2</option><option>3</option><option>4</option><option selected>6</option><option>8</option></select>
         </label>
         <label class="mini check"><input type="checkbox" id="grit" checked> DMG GRIT</label>
+        <label class="mini check" title="Short sounds that confirm saves, loads and mode changes"><input type="checkbox" id="chirps" checked> CHIRPS</label>
       </div>
       <div class="row wrap">
         <label class="mini grow">MASTER <input type="range" id="master" min="0" max="7" value="7"></label>
@@ -81,27 +82,104 @@
       <p class="hint">Keys: Z S X D C V... and Q 2 W 3 E... &nbsp; Octave: - / = or Left / Right &nbsp; Patch: Up / Down</p>
     </section>
 
-    <section class="panel recorder" aria-label="Recorder">
-      <h2>RECORDER</h2>
-      <div class="row wrap">
-        <button class="pill ab rec-btn" id="recBtn" title="Arm, record, overdub">&#9679; REC</button>
-        <button class="pill" id="playBtn" title="Play or stop the take">&#9654; PLAY</button>
-        <div class="seg" id="loopSeg" role="group" aria-label="Loop or once">
-          <button data-v="loop" class="on">LOOP</button><button data-v="once">ONCE</button>
+    <section class="panel seq" aria-label="Sequencer">
+      <div class="seq-head">
+        <h2>SEQUENCER</h2>
+        <div class="seg big-seg" id="seqMode" role="group" aria-label="Sequencer mode">
+          <button data-v="record" class="on">RECORD</button><button data-v="chain">CHAIN</button><button data-v="step">STEP</button>
         </div>
-        <button class="pill" id="undoBtn" title="Remove the last overdub">UNDO DUB</button>
       </div>
-      <p class="rec-status" id="recStatus" aria-live="polite">NO TAKE</p>
-      <div class="row wrap">
-        <label class="mini">TAKE SLOT <select id="takeSlot"></select></label>
-        <button class="pill" id="takeSave">SAVE TAKE</button>
-        <button class="pill" id="takeLoad">LOAD TAKE</button>
-        <button class="pill" id="takeExport">EXPORT TAKE</button>
-        <label class="pill file">IMPORT TAKE<input type="file" id="takeImport" accept=".json,application/json" hidden></label>
+
+      <div class="seq-pane" id="paneRecord">
+        <div class="slot-big"><span>TAKE SLOT</span><b id="takeSlotBig">1</b>
+          <button class="pill" id="takeSlotDown" aria-label="Previous take slot">&#9664;</button>
+          <select id="takeSlot" aria-label="Take slot"></select>
+          <button class="pill" id="takeSlotUp" aria-label="Next take slot">&#9654;</button>
+        </div>
+        <div class="row wrap">
+          <button class="pill ab rec-btn" id="recBtn" title="Arm, record, overdub">&#9679; REC</button>
+          <button class="pill" id="playBtn" title="Play or stop the take">&#9654; PLAY</button>
+          <button class="pill" id="newTakeBtn" title="Drop the loop and arm a new take (on the FM-1: hold REC)">NEW TAKE</button>
+          <div class="seg" id="loopSeg" role="group" aria-label="Loop or once">
+            <button data-v="loop" class="on">LOOP</button><button data-v="once">ONCE</button>
+          </div>
+          <button class="pill" id="undoBtn" title="Remove the last overdub">UNDO DUB</button>
+        </div>
+        <p class="rec-status" id="recStatus" aria-live="polite">NO TAKE</p>
+        <div class="row wrap">
+          <button class="pill" id="takeLoad">LOAD</button>
+          <button class="pill" id="takeSave">SAVE</button>
+          <button class="pill" id="takeClear">CLEAR SLOT</button>
+          <button class="pill" id="takeExport">EXPORT TAKE</button>
+          <label class="pill file">IMPORT TAKE<input type="file" id="takeImport" accept=".json,application/json" hidden></label>
+        </div>
+        <p class="hint big-hint">LOAD the slot &nbsp; SAVE stores it &nbsp; REC records new</p>
+        <p class="hint">REC arms; recording starts with the first note. REC again closes the take and loops it, PLAY closes
+          it and stops. REC while it loops OVERDUBS a new layer; NEW TAKE drops the loop and starts over. SAVE over a kept
+          take, and CLEAR SLOT, ask first: press again within 3 seconds. 8 slots in this browser.</p>
       </div>
-      <p class="hint">REC arms; recording starts with the first note. REC again closes the take and loops it, PLAY closes
-        it and stops. REC while it plays overdubs a new layer; UNDO DUB removes the last one. Takes are kept in this
-        browser (8 slots) and export as JSON. The FM-1 firmware records the same way on its REC and PLAY buttons.</p>
+
+      <div class="seq-pane" id="paneChain" hidden>
+        <div class="slot-big"><span>CHAIN</span><b id="chainBankBig">1</b>
+          <select id="chainBank" aria-label="Chain slot"><option>1</option><option>2</option><option>3</option><option>4</option></select>
+          <button class="pill" id="chainLoad">LOAD</button>
+          <button class="pill" id="chainSave">SAVE</button>
+        </div>
+        <div class="row wrap">
+          <button class="pill ab" id="chainPlay">&#9654; PLAY CHAIN</button>
+          <button class="pill" id="chainJump" title="The queued step (else the next) now">JUMP NOW</button>
+          <div class="seg" id="chainLoop" role="group" aria-label="Loop or once">
+            <button data-v="0" class="on">LOOP</button><button data-v="1">ONCE</button>
+          </div>
+          <div class="seg" id="chainQuant" role="group" aria-label="A queued step jumps at">
+            <button data-v="0" class="on">JUMP AT PASS END</button><button data-v="1">AT STEP END</button>
+          </div>
+        </div>
+        <p class="rec-status chain-status" id="chainStatus" aria-live="polite">STOPPED</p>
+        <ol class="chain-list" id="chainList"></ol>
+        <div class="row wrap">
+          <button class="pill" id="chainAdd">ADD STEP</button>
+          <button class="pill" id="chainDefault" title="Every kept take, in order, once each">ALL TAKES IN ORDER</button>
+        </div>
+        <p class="hint">A chain plays your saved takes in a row: each step is a take slot and how many times it plays.
+          While it plays, NEXT on a step queues it (live; the chain itself does not change); it jumps at the end of the
+          pass, or of the step, or at once with JUMP NOW.</p>
+      </div>
+
+      <div class="seq-pane" id="paneStep" hidden>
+        <div class="row wrap">
+          <button class="pill ab" id="stepPlay">&#9654; PLAY</button>
+          <button class="pill" id="stepEntry" title="Keys write notes and move on">&#9679; ENTRY</button>
+          <button class="pill" id="stepRest" title="Rest (Backspace or [)">REST</button>
+          <button class="pill" id="stepTie" title="Tie (])">TIE</button>
+        </div>
+        <div class="row wrap step-tabs">
+          <div class="seg" id="laneSeg" role="group" aria-label="Lane"></div>
+          <div class="seg" id="pageSeg" role="group" aria-label="Page"></div>
+        </div>
+        <div class="grid" id="stepGrid" role="grid" aria-label="Steps"></div>
+        <p class="rec-status" id="stepStatus" aria-live="polite"></p>
+        <div class="fields step-fields">
+          <div class="field"><div class="lab">NOTE<b id="stNoteV"></b></div><input type="range" id="stNote" min="-1" max="127" aria-label="Note"></div>
+          <div class="field"><div class="lab">VELOCITY<b id="stVelV"></b></div><input type="range" id="stVel" min="1" max="127" aria-label="Velocity"></div>
+          <div class="field"><div class="lab">ACCENT / TIE</div><div class="seg"><button id="stAcc">ACCENT</button><button id="stTieT">TIE</button></div></div>
+          <div class="field"><div class="lab">TEMPO<b id="tempoV"></b></div><input type="range" id="tempo" min="40" max="300" aria-label="Tempo"></div>
+          <div class="field"><div class="lab">SWING<b id="swingV"></b></div><input type="range" id="swing" min="50" max="75" aria-label="Swing"></div>
+          <div class="field"><div class="lab">LENGTH<b id="lengthV"></b></div><input type="range" id="length" min="1" max="64" aria-label="Length"></div>
+        </div>
+        <div class="row wrap" id="lanePatchRow"></div>
+        <div class="row wrap">
+          <label class="mini">PATTERN SLOT <select id="patSlot"></select></label>
+          <button class="pill" id="patLoad">LOAD</button>
+          <button class="pill" id="patSave">SAVE</button>
+          <button class="pill" id="patExport">EXPORT</button>
+          <label class="pill file">IMPORT<input type="file" id="patImport" accept=".json,application/json" hidden></label>
+        </div>
+        <p class="hint">Four lanes, the Game Boy's four channels. AUTHENTIC: lane n plays channel n with the patch's settings.
+          POLY: lanes 1 to 3 play the patch you pick for each, lane 4 is drums (C kick, D snare, F# hat, A tom). Click a
+          step to move there, again to switch it on or off. ENTRY: the keys write notes and move on; Backspace rests,
+          ] ties. Space plays and stops.</p>
+      </div>
     </section>
 
     <section class="panel editor" aria-label="Patch editor">
@@ -144,6 +222,8 @@
       <p class="hint">Emulated DMG APU, 4,194,304 Hz master clock, in an AudioWorklet. Not affiliated with Nintendo.</p>
     </footer>
   </main>
+
+  <div class="toast" id="toast" role="status" aria-live="assertive" hidden></div>
 
   <div class="start" id="start">
     <button id="startBtn" class="start-btn">PRESS START</button>

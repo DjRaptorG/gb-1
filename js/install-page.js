@@ -27,7 +27,7 @@ function progress(p) {
 }
 $('saveLog').addEventListener('click', () => {
   const head = `GB-1 installer log\npage: ${location.href}\nbrowser: ${navigator.userAgent}\n` +
-    `device: ${state.dev ? state.dev.id.text : '-'}\npackage: ${PACKAGES.gb1.name} ${PACKAGES.gb1.sha256}\n\n`;
+    `device: ${state.dev ? state.dev.id.text : '-'}\npackage: ${GB.name} ${GB.sha256}\n\n`;
   const url = URL.createObjectURL(new Blob([head + $('log').textContent], { type: 'text/plain' }));
   const a = document.createElement('a');
   a.href = url; a.download = 'gb1-install-log.txt'; a.click();
@@ -90,30 +90,37 @@ async function loadPackage(pkg) {
   return verifyPackage(new Uint8Array(await r.arrayBuffer()), pkg);
 }
 
-$('pkSha').textContent = PACKAGES.gb1.sha256;
+let GB = PACKAGES.gb1;                          // the GB-1 package to install: the latest, or the previous one
 $('stSha').textContent = PACKAGES.stock.sha256;
-(async () => {
+async function pickPackage(key) {
+  GB = PACKAGES[key] || PACKAGES.gb1;
+  state.pkg = null;
+  $('pkName').textContent = `${GB.name}, identity ${GB.product}`;
+  $('pkSha').textContent = GB.sha256;
+  $('pkState').textContent = 'Downloading...';
   try {
-    state.pkg = await loadPackage(PACKAGES.gb1);
-    $('pkState').textContent = `Verified: SHA-256 matches, identity ${state.pkg.product}, ${PACKAGES.gb1.size.toLocaleString('en-US')} bytes.`;
-    $('lcdPkg').textContent = `${PACKAGES.gb1.name} OK`;
-    log(`${PACKAGES.gb1.name} downloaded and verified (sha256 ${state.pkg.sha256})`);
+    state.pkg = await loadPackage(GB);
+    $('pkState').textContent = `Verified: SHA-256 matches, identity ${state.pkg.product}, ${GB.size.toLocaleString('en-US')} bytes.`;
+    $('lcdPkg').textContent = `${GB.name} OK`;
+    log(`${GB.name} downloaded and verified (sha256 ${state.pkg.sha256})`);
   } catch (e) {
     $('pkState').textContent = 'Failed: ' + e.message;
     $('lcdPkg').textContent = 'CHECK FAILED';
     log('package check failed: ' + e.message);
   }
   update();
-})();
+}
+$('pkPick').addEventListener('change', (e) => { if (!state.busy) pickPackage(e.target.value); });
+pickPackage('gb1');
 
 // ------------------------------------------------------------------ connect
 const NOTES = {
-  gb1: (v) => `GB-1 is already installed${v ? ` (version ${v})` : ''}. Install writes ${PACKAGES.gb1.name} over it: an update, or a reinstall if it is the same version. GB-1's saved patches live in a flash area outside the firmware, so they should be kept (not yet confirmed on hardware).`,
+  gb1: (v) => `GB-1 is already installed${v ? ` (version ${v})` : ''}. Install writes ${GB.name} over it: an update, or a reinstall if it is the same version. GB-1's saved patches live in a flash area outside the firmware, so they should be kept (not yet confirmed on hardware).`,
   rescue: () => 'The FM-1 is in USB rescue mode (OCT- held at power-on). Install writes GB-1 again.',
   stock15: () => 'M-VAVE\'s stock firmware V15. Install replaces it with GB-1; "Restore stock M-VAVE V15" below puts it back later.',
   stock: () => 'M-VAVE stock firmware, but not V15. It reports the standard FM-1 updater, so the normal install accepts it, but GB-1 has not been installed from this version yet.',
   felucca: () => 'Another firmware on the Felucca platform, which GB-1 shares, with the same updater. Install replaces it with GB-1. Its own saved data may or may not survive; export it with its own editor first.',
-  loader: () => 'An earlier install was cut off and the FM-1 is waiting in update mode. Install finishes it by writing GB-1 0.2. If you were installing a different firmware, finish with that firmware\'s installer instead.',
+  loader: () => `An earlier install was cut off and the FM-1 is waiting in update mode. Install finishes it by writing ${GB.name}. If you were installing a different firmware, finish with that firmware's installer instead.`,
   stockmini: () => 'This unit names itself miniFM_015, M-VAVE\'s V15 under another model name. The normal install checks the model name and refuses it, and GB-1 has not been tried on a unit that reports miniFM.',
   foreignloader: () => 'The unit is in the update mode of a firmware that is not on the Felucca platform. Finish that update with its own updater (for M-VAVE firmware: the FM1 workbench or M-UPGRADE), then connect again.',
   unknown: () => 'This identity is not one this page knows. It may be another firmware, or not an FM-1 at all.',
@@ -218,7 +225,7 @@ async function run(action) {
   state.last = action;
   const stock = action === 'restore';
   const force = action === 'force';
-  const target = stock ? PACKAGES.stock : PACKAGES.gb1;
+  const target = stock ? PACKAGES.stock : GB;
   state.busy = true; update();
   $('retryBtn').hidden = true;
   progress(1);

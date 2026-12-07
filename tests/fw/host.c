@@ -27,8 +27,8 @@
 
 static volatile uint32_t fm1_ms;
 static struct { uint32_t notes, buttons; } fm1_in;
-static uint32_t host_edges;
-static uint32_t fm1_input_edges(uint32_t *released) { uint32_t b = host_edges; host_edges = 0; *released = 0; return b; }
+static uint32_t host_edges, host_rel;
+static uint32_t fm1_input_edges(uint32_t *released) { uint32_t b = host_edges; host_edges = 0; *released = host_rel; host_rel = 0; return b; }
 static uint32_t fm1_input_note_edges(void) { return 0; }   /* (the script sets fm1_in.notes) */
 static int32_t host_enc[8];
 static int32_t fm1_enc_take(uint32_t e) { int32_t t = host_enc[e & 7u]; host_enc[e & 7u] = 0; return t; }
@@ -88,9 +88,10 @@ static void app_audio(int32_t *out, uint32_t n);
 static void app_main(void);
 
 /* the script: at t ms, keys down (bit k = key k, 0 = F3), a button edge, a MIDI message. A script file (the second
- * argument) replaces it, a line each: "T keys MASK" (hex or decimal), "T btn ID", "T enc ID STEPS", "T shot", "T midi ST D1 D2",
- * "T end" */
-typedef struct { uint32_t t, keys; int btn, enc, steps; uint8_t st, d1, d2; } host_ev_t;
+ * argument) replaces it, a line each: "T keys MASK" (hex or decimal), "T btn ID" (pressed and let go), "T down ID" (held),
+ * "T up ID", "T enc ID STEPS", "T shot", "T midi ST D1 D2", "T end" */
+typedef struct { uint32_t t, keys; int btn, enc, steps; uint8_t st, d1, d2; } host_ev_t;   /* steps on a btn: 0 press
+                                                   and release, 1 down (held), 2 up */
 #define HOST_SHOT (-2)                          /* (an event's enc: the screen now, "T shot") */
 static const host_ev_t SCRIPT0[] = {
     {200, 1u << 7, -1, -1, 0, 0, 0, 0},                         /* C4 */
@@ -120,6 +121,8 @@ static void read_script(const char *path)
         if (!strcmp(what, "end")) { end_ms = e.t; continue; }
         if (!strcmp(what, "keys")) { sscanf(line, "%*u %*s %i", (int *)&e.keys); }
         else if (!strcmp(what, "btn")) { sscanf(line, "%*u %*s %d", &e.btn); }
+        else if (!strcmp(what, "down")) { sscanf(line, "%*u %*s %d", &e.btn); e.steps = 1; }
+        else if (!strcmp(what, "up")) { sscanf(line, "%*u %*s %d", &e.btn); e.steps = 2; }
         else if (!strcmp(what, "shot")) e.enc = HOST_SHOT;
         else if (!strcmp(what, "enc")) { sscanf(line, "%*u %*s %d %d", &e.enc, &e.steps); }
         else if (!strcmp(what, "midi")) { sscanf(line, "%*u %*s %i %u %u", (int *)&a, &b, &c); e.st = (uint8_t)a; e.d1 = (uint8_t)b; e.d2 = (uint8_t)c; }
@@ -187,8 +190,12 @@ static void platform_poll(void)                 /* one call = one millisecond */
             write_ppm(fm1_ms);
         else if (script[step].enc >= 0)
             host_enc[script[step].enc & 7] += script[step].steps;
-        else if (script[step].btn >= 0)
-            host_edges |= 1u << script[step].btn;
+        else if (script[step].btn >= 0) {       /* a press and release in one go, or held down, or let go */
+            uint32_t bit = 1u << script[step].btn;
+            if (script[step].steps != 2) host_edges |= bit;
+            if (script[step].steps == 1) fm1_in.buttons |= bit;
+            else { fm1_in.buttons &= ~bit; host_rel |= bit; }
+        }
         else
             fm1_in.notes = script[step].keys;
         step++;

@@ -1,7 +1,9 @@
 // GB-1 UI: audio bootstrap, patch browser + editor, keyboards, WebMIDI, library.
 import { normalizePatch, packPatch, unpackPatch, WAVE_PRESETS, CATEGORIES, TICK_HZ } from './engine.js';
 import { FACTORY } from './patches.js';
-import { Recorder, EV, ST } from './recorder.js';
+import { Recorder, EV, ST, Confirm } from './recorder.js';
+import { ChainPlayer, defaultChain, packChain, unpackChain, RP, CHAIN_MAX } from './chain.js';
+import * as SQ from './sequencer.js';
 
 const $ = (id) => document.getElementById(id);
 const clone = (o) => JSON.parse(JSON.stringify(o));
@@ -32,9 +34,12 @@ Object.assign(state, (() => {
   if (typeof s.grit === 'boolean') o.grit = s.grit;
   if (Number.isInteger(s.octave) && s.octave >= 0 && s.octave <= 7) o.octave = s.octave;
   if (Number.isInteger(s.master) && s.master >= 0 && s.master <= 7) o.master = s.master;
+  if (typeof s.chirps === 'boolean') o.chirps = s.chirps;
   return o;
 })());
-const saveSettings = () => store('gb1.settings', { mode: state.mode, voices: state.voices, grit: state.grit, octave: state.octave, master: state.master });
+if (state.chirps === undefined) state.chirps = true;
+const saveSettings = () => store('gb1.settings', { mode: state.mode, voices: state.voices, grit: state.grit, octave: state.octave,
+  master: state.master, chirps: state.chirps });
 
 // ------------------------------------------------------------------ audio
 let ctx = null, node = null;
@@ -46,7 +51,22 @@ function pushAllSettings() {
   post({ type: 'master', value: state.master });
   post({ type: 'bendRange', value: state.bendRange });
   post({ type: 'patch', patch: state.patch });
+  post({ type: 'chirpOn', on: state.chirps });
 }
+
+// ------------------------------------------------------------------ toasts and chirps (README "Confirmations")
+// Every take, chain and step action says what it did in big letters for 2.5 s and with a chirp on the chip.
+let toastTimer = null;
+function toast(text) {
+  const t = $('toast');
+  t.textContent = text; t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, 2500);
+  if (window.gb1) window.gb1.lastToast = text;
+}
+function chirp(name) { if (state.chirps) { if (!ctx) startAudio(); post({ type: 'chirp', name }); } if (window.gb1) window.gb1.chirps.push(name); }
+const confirmQ = new Confirm(3000);
+setInterval(() => { if (confirmQ.waiting(nowMs())) chirp('TICK'); }, 300);   // (a question waits: it ticks)
 
 async function startAudio() {
   if (ctx) { if (ctx.state !== 'running') await ctx.resume(); return; }
@@ -55,6 +75,7 @@ async function startAudio() {
   node = new AudioWorkletNode(ctx, 'gb1-processor', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   node.connect(ctx.destination);
   node.port.onmessage = (e) => {
+    if (e.data.type === 'seqStep') { onSeqStep(e.data.step); return; }
     if (e.data.type !== 'viz') return;
     const d = e.data;
     if (window.gb1) window.gb1.lastViz = { meters: d.meters, voices: d.voices, peak: d.scope.reduce((m, x) => Math.max(m, Math.abs(x)), 0) };
@@ -73,6 +94,7 @@ function noteOn(note, vel = 100, src = 'api') {
   if (note < 0 || note > 127) return;
   if (!ctx) startAudio();
   recorder.input(nowMs(), EV.ON, note, vel);
+  stepKey(note, vel);
   post({ type: 'noteOn', note, vel });
   down.set(src + ':' + note, note);
   setKeyLit(note, true);
@@ -462,7 +484,9 @@ function queueEditor() {
 // channel 1) play and edit this page; on channel 16 it says when its patch changed (3C), and the page reads that patch
 // (5D -> 37 + 64 bytes), so every edit made on the FM-1 shows here. README "Playing the web synth from the FM-1".
 const FM1_RE = /fm-1|gb-1/i;
-const DEVICE_CCS = new Set([0x1b, 0x1c, 0x1d, 0x1e, 0x28, 0x30, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x3c, 0x3d, 0x3e, 0x3f, 0x4c, 0x4d, 0x56, 0x57, 0x6e]);
+const DEVICE_CCS = new Set([0x1b, 0x1c, 0x1d, 0x1e, 0x28, 0x30, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x3c, 0x3d, 0x3e, 0x3f, 0x4c, 0x4d, 0x56, 0x57, 0x6e,
+  0x08, 0x09, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a,
+  0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27]);   // (0x08..0x27: 0.3's action reports, README "Confirmations")
 let fm1Out = null, autoPicked = false, devRx = null, devAsked = 0;
 function fm1Send(d1, d2) { if (fm1Out) try { fm1Out.send([0xbf, d1, d2 & 0x7f]); } catch (e) { /* unplugged */ } }
 function fm1Msg(t) { $('fm1Msg').textContent = t; }
@@ -486,6 +510,7 @@ function deviceCC(d1, d2) {
   } else if (d1 === 0x56 || d1 === 0x3e) fm1Msg(`The FM-1 took the patch (slot ${d2 + 1}).`);
   else if (d1 === 0x57 || d1 === 0x3f) fm1Msg(`The FM-1 refused the patch (slot ${d2 + 1}).`);
   else if (d1 === 0x4d) fm1Msg(d2 ? `The FM-1 could not keep its library (error ${d2}).` : 'Kept in the FM-1\'s flash.');
+  else fm1Report(d1, d2);
 }
 async function fm1SendFrame(begin, slot) {
   if (!fm1Out) return;
@@ -567,17 +592,28 @@ function renderRecorder() {
   $('undoBtn').disabled = !r.top || r.state !== ST.PLAY && r.state !== ST.STOP;
   document.querySelectorAll('#loopSeg button').forEach((b) => b.classList.toggle('on', (b.dataset.v === 'once') === r.once));
   $('lcdMode').textContent = r.state === ST.STOP ? (state.mode === 'poly' ? `POLY${state.voices}` : 'AUTH') : r.state === ST.ARMED ? 'ARM' : r.state;
+  $('takeSlotBig').textContent = $('takeSlot').value || '1';
+  if (typeof renderChain === 'function' && chainPlayer.playing) renderChainStatus();
 }
+const takeKept = (i) => !!load('gb1.take.' + i, null);   // slot i (1..8) holds a take
 function fillTakeSlots() {
   const sel = $('takeSlot'), k = sel.value || '1';
   sel.innerHTML = '';
   for (let i = 1; i <= TAKE_SLOTS; i++) {
     const o = document.createElement('option');
     o.value = String(i);
-    o.textContent = `${i}${load('gb1.take.' + i, null) ? ' *' : ''}`;
+    o.textContent = `${i}${takeKept(i) ? ' (kept)' : ' (empty)'}`;
     sel.appendChild(o);
   }
   sel.value = k;
+  $('takeSlotBig').textContent = sel.value;
+}
+function stepTakeSlot(d) {
+  const sel = $('takeSlot'), i = ((+sel.value - 1 + d + TAKE_SLOTS) % TAKE_SLOTS) + 1;
+  sel.value = String(i); confirmQ.cancel();
+  $('takeSlotBig').textContent = String(i);
+  chirp('TICK');
+  toast(`TAKE SLOT ${i} ${takeKept(i) ? '(KEPT)' : '(EMPTY)'}`);
 }
 let recTimer = null;
 function recRun() {
@@ -587,21 +623,57 @@ function recRun() {
   if (!active && recTimer) { clearInterval(recTimer); recTimer = null; }
 }
 setInterval(() => { recRun(); if (recorder.state !== ST.STOP) renderRecorder(); }, 100);
-$('recBtn').addEventListener('click', () => { if (!ctx) startAudio(); recorder.rec(nowMs()); recRun(); renderRecorder(); });
-$('playBtn').addEventListener('click', () => { if (!ctx) startAudio(); recorder.play(nowMs()); recRun(); renderRecorder(); });
+$('recBtn').addEventListener('click', () => {
+  if (!ctx) startAudio();
+  if (chainPlayer.playing) chainPlayer.stop(nowMs());
+  const was = recorder.state;
+  recorder.rec(nowMs()); recRun(); renderRecorder();
+  if (was === ST.PLAY) toast('OVERDUB (NEW TAKE: drop the loop)');
+  else if (recorder.state === ST.ARMED) toast('ARMED: PLAY A NOTE');
+});
+$('playBtn').addEventListener('click', () => {
+  if (!ctx) startAudio();
+  if (chainPlayer.playing) chainPlayer.stop(nowMs());
+  recorder.play(nowMs()); recRun(); renderRecorder();
+});
+$('newTakeBtn').addEventListener('click', () => {
+  if (recorder.recNew(nowMs())) { toast('NEW TAKE: ARMED'); chirp('RECORD'); } else if (recorder.state === ST.STOP) { recorder.rec(nowMs()); toast('ARMED: PLAY A NOTE'); }
+  recRun(); renderRecorder();
+});
+$('takeSlotDown').addEventListener('click', () => stepTakeSlot(-1));
+$('takeSlotUp').addEventListener('click', () => stepTakeSlot(1));
+$('takeSlot').addEventListener('change', () => { confirmQ.cancel(); $('takeSlotBig').textContent = $('takeSlot').value; toast(`TAKE SLOT ${$('takeSlot').value}`); });
 $('undoBtn').addEventListener('click', () => { recorder.undo(nowMs()); renderRecorder(); });
 document.querySelectorAll('#loopSeg button').forEach((b) => b.addEventListener('click', () => { recorder.once = b.dataset.v === 'once'; renderRecorder(); }));
+// SAVE over a kept take, and CLEAR SLOT, ask first: the same button again within 3 s does it (as on the FM-1)
 $('takeSave').addEventListener('click', () => {
-  if (!recorder.events.length || recorder.state === ST.REC || recorder.state === ST.DUB) { msg('Nothing to save: record a take first.'); return; }
-  try { localStorage.setItem('gb1.take.' + $('takeSlot').value, JSON.stringify(recorder.toJSON())); msg(`Take saved in slot ${$('takeSlot').value}.`); }
-  catch (e) { msg('This browser would not keep the take (storage full or blocked). Use EXPORT TAKE instead.'); }
-  fillTakeSlots();
+  const n = +$('takeSlot').value;
+  if (!recorder.events.length || recorder.state === ST.REC || recorder.state === ST.DUB || recorder.state === ST.ARMED) {
+    toast('NO TAKE TO SAVE'); chirp('EMPTY'); return;
+  }
+  if (takeKept(n) && !confirmQ.ask('take-save', n, nowMs())) { toast(`OVERWRITE TAKE ${n}? SAVE AGAIN`); chirp('TICK'); return; }
+  try {
+    localStorage.setItem('gb1.take.' + n, JSON.stringify(recorder.toJSON()));
+    recorder.unsaved = false;
+    toast(`TAKE ${n} SAVED`); chirp('SAVED');
+  } catch (e) { toast('SAVE FAILED'); chirp('ERROR'); msg('This browser would not keep the take (storage full or blocked). Use EXPORT TAKE instead.'); }
+  fillTakeSlots(); renderChain();
 });
 $('takeLoad').addEventListener('click', () => {
-  const t = load('gb1.take.' + $('takeSlot').value, null);
-  if (!t) { msg(`Take slot ${$('takeSlot').value} is empty.`); return; }
-  try { recorder.load(t); msg(`Take ${$('takeSlot').value} loaded. Press PLAY.`); } catch (e) { msg('Could not load that take: ' + e.message); }
+  const n = +$('takeSlot').value, t = load('gb1.take.' + n, null);
+  confirmQ.cancel();
+  if (!t) { toast(`SLOT ${n} EMPTY`); chirp('EMPTY'); return; }
+  if (chainPlayer.playing) chainPlayer.stop(nowMs());
+  try { recorder.load(t); toast(`TAKE ${n} LOADED`); chirp('LOADED'); } catch (e) { toast(`TAKE ${n} DAMAGED`); chirp('ERROR'); }
   renderRecorder();
+});
+$('takeClear').addEventListener('click', () => {
+  const n = +$('takeSlot').value;
+  if (!takeKept(n)) { toast(`SLOT ${n} EMPTY`); chirp('EMPTY'); return; }
+  if (!confirmQ.ask('take-clear', n, nowMs())) { toast(`CLEAR TAKE ${n}? CLEAR AGAIN`); chirp('TICK'); return; }
+  try { localStorage.removeItem('gb1.take.' + n); } catch (e) { /* storage unavailable */ }
+  toast(`SLOT ${n} CLEARED`); chirp('CLEARED');
+  fillTakeSlots(); renderChain();
 });
 $('takeExport').addEventListener('click', () => {
   if (!recorder.events.length) { msg('Nothing to export: record a take first.'); return; }
@@ -612,6 +684,324 @@ $('takeImport').addEventListener('change', (e) => {
   if (f) f.text().then((txt) => { try { recorder.load(JSON.parse(txt)); msg(`Take imported (${recorder.events.length} events). Press PLAY.`); } catch (err) { msg('Not a GB-1 take: ' + err.message); } renderRecorder(); });
   e.target.value = '';
 });
+
+// ------------------------------------------------------------------ sequencer modes (README "CHAIN mode", "STEP mode")
+// RECORD (the take looper), CHAIN (saved takes in a row) and STEP (the 4-lane grid), as SEQ switches them on the FM-1.
+let seqMode = 'record';
+function setSeqMode(m, quiet) {
+  if (m === seqMode && quiet !== false) return;
+  seqMode = m;
+  document.querySelectorAll('#seqMode button').forEach((b) => b.classList.toggle('on', b.dataset.v === m));
+  $('paneRecord').hidden = m !== 'record'; $('paneChain').hidden = m !== 'chain'; $('paneStep').hidden = m !== 'step';
+  if (m === 'record' && chainPlayer.playing) chainPlayer.stop(nowMs());   // (the looper needs its player back)
+  if (m === 'chain' && !chainCustom) { chainPlayer.chain = defaultChain(usedSlots()); renderChain(); }
+  if (quiet !== true) { toast(`${m.toUpperCase()} MODE`); chirp(m === 'step' ? 'STEP' : m === 'chain' ? 'CHAIN' : 'RECORD'); }
+}
+document.querySelectorAll('#seqMode button').forEach((b) => b.addEventListener('click', () => setSeqMode(b.dataset.v, false)));
+
+// ------------------------------------------------------------------ CHAIN (js/chain.js)
+const usedSlots = () => Array.from({ length: 8 }, (_, i) => takeKept(i + 1));
+let chainCustom = false;                        // edited or loaded: else every kept take, in order
+const chainPlayer = new ChainPlayer(recorder, (s) => load('gb1.take.' + (s + 1), null), {
+  report: (code, v) => {
+    if (code === RP.CHAIN_SKIP) toast(`SLOT ${v} EMPTY: SKIPPED`);
+    if (code === RP.CHAIN_STATE && !v) { renderRecorder(); }
+    renderChainStatus();
+  },
+  chirp: (n) => chirp(n),
+  restore: (snap) => recorder.sink.restore(snap),
+});
+const chainEdited = () => { chainCustom = true; renderChain(); };
+function renderChainStatus() {
+  const c = chainPlayer, st = $('chainStatus');
+  if (!c.playing) st.textContent = 'STOPPED: PLAY CHAIN';
+  else {
+    const s = c.chain.steps[c.cur];
+    st.innerHTML = `STEP ${c.cur + 1} &middot; TAKE ${s.slot + 1} &middot; PASS ${Math.min(c.pass + 1, s.rep)}/${s.rep}` +
+      (c.next >= 0 ? ` <span class="next">NEXT: ${c.next + 1}</span>` : '');
+  }
+  $('chainPlay').classList.toggle('on', c.playing);
+  $('chainPlay').innerHTML = c.playing ? '&#9632; STOP CHAIN' : '&#9654; PLAY CHAIN';
+  document.querySelectorAll('#chainList li').forEach((li, i) => {
+    li.classList.toggle('now', c.playing && i === c.cur);
+    li.classList.toggle('queued', c.playing && i === c.next);
+  });
+}
+function renderChain() {
+  const c = chainPlayer.chain, list = $('chainList'), used = usedSlots();
+  list.innerHTML = '';
+  c.steps.forEach((st, i) => {
+    const li = document.createElement('li');
+    li.classList.toggle('empty', !used[st.slot]);
+    const n = document.createElement('span'); n.className = 'n'; n.textContent = String(i + 1);
+    const ls = document.createElement('label'); ls.innerHTML = '<span>TAKE</span>';
+    const sel = document.createElement('select'); sel.setAttribute('aria-label', `Step ${i + 1} take slot`);
+    for (let k = 0; k < 8; k++) { const o = document.createElement('option'); o.value = k; o.textContent = `${k + 1}${used[k] ? '' : ' (empty)'}`; sel.appendChild(o); }
+    sel.value = st.slot;
+    sel.addEventListener('change', () => { st.slot = +sel.value; chainEdited(); });
+    ls.appendChild(sel);
+    const lr = document.createElement('label'); lr.innerHTML = '<span>REPEATS</span>';
+    const rep = document.createElement('select'); rep.setAttribute('aria-label', `Step ${i + 1} repeats`);
+    for (let k = 1; k <= 16; k++) { const o = document.createElement('option'); o.value = k; o.textContent = `x${k}`; rep.appendChild(o); }
+    rep.value = st.rep;
+    rep.addEventListener('change', () => { st.rep = +rep.value; chainEdited(); });
+    lr.appendChild(rep);
+    const nx = document.createElement('button'); nx.className = 'pill'; nx.textContent = 'NEXT';
+    nx.title = 'Play this step next (live)';
+    nx.addEventListener('click', () => {
+      if (!chainPlayer.playing) { toast('PLAY THE CHAIN FIRST'); chirp('EMPTY'); return; }
+      chainPlayer.queue(i);
+      toast(chainPlayer.next >= 0 ? `NEXT: ${i + 1}` : `NEXT: ${i + 1} (IN ORDER)`);
+      renderChainStatus();
+    });
+    const del = document.createElement('button'); del.className = 'pill'; del.textContent = '✕'; del.title = 'Delete this step';
+    del.setAttribute('aria-label', `Delete step ${i + 1}`);
+    del.addEventListener('click', () => {
+      if (c.steps.length <= 1) { toast('LAST STEP STAYS'); chirp('ERROR'); return; }
+      if (chainPlayer.playing) { toast('STOP THE CHAIN FIRST'); chirp('ERROR'); return; }
+      c.steps.splice(i, 1); toast(`STEP ${i + 1} DELETED`); chirp('CLEARED'); chainEdited();
+    });
+    li.append(n, ls, lr, nx, del);
+    list.appendChild(li);
+  });
+  document.querySelectorAll('#chainLoop button').forEach((b) => b.classList.toggle('on', +b.dataset.v === c.once));
+  document.querySelectorAll('#chainQuant button').forEach((b) => b.classList.toggle('on', +b.dataset.v === c.quant));
+  $('chainBankBig').textContent = $('chainBank').value;
+  renderChainStatus();
+}
+function chainPlayToggle() {
+  const now = nowMs();
+  if (!ctx) startAudio();
+  if (chainPlayer.playing) { chainPlayer.stop(now); toast('CHAIN STOPPED'); }
+  else {
+    if (recorder.unsaved && recorder.events.length && !confirmQ.ask('chain-play', 0, now)) {
+      toast('TAKE NOT SAVED! PLAY AGAIN TO DROP IT'); chirp('TICK'); return;
+    }
+    if (!chainCustom) chainPlayer.chain = defaultChain(usedSlots());
+    if (chainPlayer.start(now)) toast(`CHAIN ${$('chainBank').value}: PLAY`);
+    else toast(recorder.state === ST.STOP ? 'NO TAKES TO CHAIN' : 'RECORDING: STOP IT FIRST');
+  }
+  recRun(); renderRecorder(); renderChain();
+}
+$('chainPlay').addEventListener('click', chainPlayToggle);
+$('chainJump').addEventListener('click', () => {
+  if (!chainPlayer.playing) { toast('PLAY THE CHAIN FIRST'); chirp('EMPTY'); return; }
+  chainPlayer.jumpNow(nowMs()); toast(`JUMP: STEP ${chainPlayer.cur + 1}`); renderChainStatus();
+});
+$('chainAdd').addEventListener('click', () => {
+  const c = chainPlayer.chain;
+  if (c.steps.length >= CHAIN_MAX) { toast('CHAIN FULL: 16 STEPS'); chirp('ERROR'); return; }
+  const last = c.steps[c.steps.length - 1];
+  c.steps.push({ slot: (last.slot + 1) % 8, rep: 1 });
+  toast(`STEP ${c.steps.length} ADDED`); chirp('SAVED'); chainEdited();
+});
+$('chainDefault').addEventListener('click', () => {
+  if (chainPlayer.playing) chainPlayer.stop(nowMs());
+  chainPlayer.chain = defaultChain(usedSlots()); chainCustom = false; renderChain(); toast('ALL TAKES IN ORDER');
+});
+document.querySelectorAll('#chainLoop button').forEach((b) => b.addEventListener('click', () => {
+  chainPlayer.chain.once = +b.dataset.v; toast(b.dataset.v === '1' ? 'CHAIN ONCE' : 'CHAIN LOOP'); chainEdited();
+}));
+document.querySelectorAll('#chainQuant button').forEach((b) => b.addEventListener('click', () => {
+  chainPlayer.chain.quant = +b.dataset.v; toast(b.dataset.v === '1' ? 'JUMP AT STEP END' : 'JUMP AT PASS END'); chainEdited();
+}));
+$('chainBank').addEventListener('change', () => { confirmQ.cancel(); $('chainBankBig').textContent = $('chainBank').value; toast(`CHAIN SLOT ${$('chainBank').value}`); });
+$('chainSave').addEventListener('click', () => {
+  const n = +$('chainBank').value, key = 'gb1.chain.' + n;
+  if (load(key, null) && !confirmQ.ask('chain-save', n, nowMs())) { toast(`OVERWRITE CHAIN ${n}? SAVE AGAIN`); chirp('TICK'); return; }
+  try { localStorage.setItem(key, JSON.stringify(SQ.toHex(packChain(chainPlayer.chain)))); chainCustom = true; toast(`CHAIN ${n} SAVED`); chirp('SAVED'); }
+  catch (e) { toast('SAVE FAILED'); chirp('ERROR'); }
+});
+$('chainLoad').addEventListener('click', () => {
+  const n = +$('chainBank').value, h = load('gb1.chain.' + n, null);
+  confirmQ.cancel();
+  if (chainPlayer.playing) chainPlayer.stop(nowMs());
+  if (!h) { chainPlayer.chain = defaultChain(usedSlots()); chainCustom = false; toast(`CHAIN ${n} EMPTY: ALL TAKES`); chirp('EMPTY'); renderChain(); return; }
+  let c = null;
+  try { c = unpackChain(SQ.fromHex(h)); } catch (e) { c = null; }
+  if (!c) { toast(`CHAIN ${n} DAMAGED`); chirp('ERROR'); return; }
+  chainPlayer.chain = c; chainCustom = true; toast(`CHAIN ${n} LOADED`); chirp('LOADED'); renderChain();
+});
+setInterval(() => { if (chainPlayer.playing && seqMode === 'chain') renderChainStatus(); }, 200);
+
+// ------------------------------------------------------------------ STEP (js/sequencer.js; the worklet plays it)
+let pat = SQ.newPattern();
+{
+  const saved = load('gb1.pattern.cur', null);
+  try { const b = saved && SQ.fromHex(saved); if (b && !SQ.checkPattern(SQ.sealPattern(Uint8Array.from(b)))) pat = SQ.sealPattern(b); } catch (e) { /* a new one */ }
+}
+const sq = { lane: 0, cursor: 0, entry: false, playing: false, head: -1, lastNote: 60 };
+const LANE_NAMES = ['PULSE 1', 'PULSE 2', 'WAVE', 'NOISE'];
+const DRUMS = SQ.DRUM_NAMES.map((n) => FACTORY.find((p) => p.name === n) || null);
+function patChanged() {
+  SQ.sealPattern(pat);
+  post({ type: 'pattern', bytes: [...pat] });
+  store('gb1.pattern.cur', SQ.toHex(pat));
+  renderStep();
+}
+function pushLanePatches() {
+  const list = bankList();
+  post({ type: 'lanePatches', lanes: [0, 1, 2].map((l) => { const s = SQ.laneSlot(pat, l); return s === SQ.SLOT_PLAYING || !list[s] ? null : list[s].p; }), drums: DRUMS });
+}
+function stepKey(note, vel) {                   // a key or a MIDI note: in ENTRY, written to the step, then on
+  if (seqMode !== 'step' || !sq.entry) return;
+  SQ.setStep(pat, sq.lane, sq.cursor, { note, vel: vel || 100, accent: 0, tie: 0 });
+  sq.lastNote = note;
+  sq.cursor = (sq.cursor + 1) % SQ.patLength(pat);
+  patChanged();
+}
+function stepRest() { SQ.setStep(pat, sq.lane, sq.cursor, { vel: 0 }); sq.cursor = (sq.cursor + 1) % SQ.patLength(pat); patChanged(); }
+function stepTie() {
+  const len = SQ.patLength(pat), p = SQ.getStep(pat, sq.lane, (sq.cursor + len - 1) % len);
+  SQ.setStep(pat, sq.lane, sq.cursor, p.rest ? { note: sq.lastNote, vel: 100, tie: 1, accent: 0 } : { note: p.note, vel: p.vel, tie: 1, accent: 0 });
+  sq.cursor = (sq.cursor + 1) % len; patChanged();
+}
+function stepPlayToggle() {
+  if (!ctx) startAudio();
+  sq.playing = !sq.playing;
+  if (sq.playing) { pushLanePatches(); post({ type: 'pattern', bytes: [...SQ.sealPattern(pat)] }); }
+  post({ type: 'seqPlay', on: sq.playing });
+  if (!sq.playing) sq.head = -1;
+  renderStep();
+}
+function onSeqStep(step) { sq.head = step; if (seqMode === 'step') renderGridHead(); }
+function renderGridHead() {
+  document.querySelectorAll('#stepGrid .cell').forEach((c) => c.classList.toggle('head', sq.playing && +c.dataset.s === sq.head));
+}
+function renderStep() {
+  const len = SQ.patLength(pat), pg = Math.floor(sq.cursor / 16), pages = Math.ceil(len / 16);
+  if (sq.cursor >= len) sq.cursor = len - 1;
+  const ls = $('laneSeg'); ls.innerHTML = '';
+  for (let l = 0; l < 4; l++) {
+    const b = document.createElement('button'); b.textContent = `LANE ${l + 1}`; b.className = l === sq.lane ? 'on' : '';
+    b.title = LANE_NAMES[l];
+    b.addEventListener('click', () => { sq.lane = l; renderStep(); }); ls.appendChild(b);
+  }
+  const ps = $('pageSeg'); ps.innerHTML = '';
+  for (let p = 0; p < 4; p++) {
+    const b = document.createElement('button'); b.textContent = `PG ${p + 1}`; b.className = p === pg ? 'on' : '';
+    b.disabled = p >= pages;
+    b.addEventListener('click', () => { sq.cursor = p * 16; renderStep(); }); ps.appendChild(b);
+  }
+  const g = $('stepGrid'); g.innerHTML = '';
+  for (let l = 0; l < 4; l++) {
+    const lab = document.createElement('div'); lab.className = 'lane-lbl' + (l === sq.lane ? ' armed' : ''); lab.textContent = String(l + 1);
+    g.appendChild(lab);
+    for (let i = 0; i < 16; i++) {
+      const s = pg * 16 + i, st = SQ.getStep(pat, l, s), c = document.createElement('button');
+      c.className = 'cell' + (i % 4 === 0 ? ' beat' : '') + (s >= len ? ' off' : st.rest ? '' : st.tie ? ' tie' : st.accent ? ' acc' : ' note') +
+        (s === sq.cursor && l === sq.lane ? ' cur' : '') + (sq.entry ? ' entry' : '') + (sq.playing && s === sq.head ? ' head' : '');
+      c.dataset.s = s; c.dataset.l = l;
+      c.textContent = st.rest || st.tie ? '' : noteName(st.note);
+      c.setAttribute('aria-label', `Lane ${l + 1} step ${s + 1}: ${st.rest ? 'rest' : noteName(st.note) + (st.tie ? ' tie' : '')}`);
+      c.addEventListener('click', () => {
+        if (s === sq.cursor && l === sq.lane) {   // the step under the cursor: on or off
+          const cur = SQ.getStep(pat, l, s);
+          SQ.setStep(pat, l, s, cur.rest ? { note: cur.note || sq.lastNote, vel: 100 } : { vel: 0 });
+          patChanged();
+        } else { sq.cursor = s; sq.lane = l; renderStep(); }
+      });
+      g.appendChild(c);
+    }
+  }
+  const cs = SQ.getStep(pat, sq.lane, sq.cursor);
+  $('stepStatus').textContent = `LANE ${sq.lane + 1} ${state.mode === 'poly' ? (sq.lane === 3 ? 'DRUMS' : 'PATCH') : LANE_NAMES[sq.lane]}  STEP ${sq.cursor + 1}/${len}  ` +
+    (cs.rest ? 'REST' : `${noteName(cs.note)} V${cs.vel}${cs.accent ? ' ACC' : ''}${cs.tie ? ' TIE' : ''}`) + (sq.entry ? '  ENTRY' : '');
+  $('stNote').value = cs.rest ? -1 : cs.note; $('stNoteV').textContent = cs.rest ? 'REST' : noteName(cs.note);
+  $('stVel').value = cs.vel || 100; $('stVelV').textContent = cs.rest ? '-' : String(cs.vel);
+  $('stAcc').classList.toggle('on', !!cs.accent); $('stTieT').classList.toggle('on', !!cs.tie);
+  $('tempo').value = SQ.patTempo(pat); $('tempoV').textContent = `${SQ.patTempo(pat)} BPM`;
+  $('swing').value = SQ.patSwing(pat); $('swingV').textContent = `${SQ.patSwing(pat)}%`;
+  $('length').value = len; $('lengthV').textContent = `${len}`;
+  $('stepPlay').classList.toggle('on', sq.playing); $('stepPlay').innerHTML = sq.playing ? '&#9632; STOP' : '&#9654; PLAY';
+  $('stepEntry').classList.toggle('on', sq.entry);
+  const row = $('lanePatchRow'); row.innerHTML = '';
+  if (state.mode === 'poly') {
+    const list = bankList();
+    for (let l = 0; l < 3; l++) {
+      const lab = document.createElement('label'); lab.className = 'mini'; lab.textContent = `LANE ${l + 1} `;
+      const sel = document.createElement('select');
+      sel.innerHTML = '<option value="255">THE PATCH PLAYING</option>' + list.map((x, i) => `<option value="${i}">${i + 1} ${x.p.name}</option>`).join('');
+      sel.value = String(SQ.laneSlot(pat, l));
+      sel.addEventListener('change', () => { SQ.setLaneSlot(pat, l, +sel.value); patChanged(); pushLanePatches(); });
+      lab.appendChild(sel); row.appendChild(lab);
+    }
+  }
+}
+$('stepPlay').addEventListener('click', stepPlayToggle);
+$('stepEntry').addEventListener('click', () => { sq.entry = !sq.entry; toast(sq.entry ? 'ENTRY ON: PLAY NOTES' : 'ENTRY OFF'); renderStep(); });
+$('stepRest').addEventListener('click', stepRest);
+$('stepTie').addEventListener('click', stepTie);
+$('stNote').addEventListener('input', (e) => {
+  const v = +e.target.value;
+  SQ.setStep(pat, sq.lane, sq.cursor, v < 0 ? { vel: 0 } : { note: v, vel: SQ.getStep(pat, sq.lane, sq.cursor).vel || 100 });
+  if (v >= 0) sq.lastNote = v;
+  patChanged();
+});
+$('stVel').addEventListener('input', (e) => { if (!SQ.getStep(pat, sq.lane, sq.cursor).rest) { SQ.setStep(pat, sq.lane, sq.cursor, { vel: +e.target.value }); patChanged(); } });
+$('stAcc').addEventListener('click', () => { const s = SQ.getStep(pat, sq.lane, sq.cursor); if (!s.rest) { SQ.setStep(pat, sq.lane, sq.cursor, { accent: s.accent ? 0 : 1 }); patChanged(); } });
+$('stTieT').addEventListener('click', () => { const s = SQ.getStep(pat, sq.lane, sq.cursor); if (!s.rest) { SQ.setStep(pat, sq.lane, sq.cursor, { tie: s.tie ? 0 : 1 }); patChanged(); } });
+$('tempo').addEventListener('input', (e) => { SQ.setTempo(pat, +e.target.value); patChanged(); });
+$('swing').addEventListener('input', (e) => { SQ.setSwing(pat, +e.target.value); patChanged(); });
+$('length').addEventListener('input', (e) => { SQ.setLength(pat, +e.target.value); patChanged(); });
+{
+  const sel = $('patSlot');
+  for (let i = 1; i <= 8; i++) { const o = document.createElement('option'); o.value = String(i); o.textContent = String(i); sel.appendChild(o); }
+}
+$('patSave').addEventListener('click', () => {
+  const n = +$('patSlot').value, key = 'gb1.pattern.' + n;
+  if (load(key, null) && !confirmQ.ask('pat-save', n, nowMs())) { toast(`OVERWRITE PATTERN ${n}? SAVE AGAIN`); chirp('TICK'); return; }
+  try { localStorage.setItem(key, JSON.stringify(SQ.patternToJSON(pat))); toast(`PATTERN ${n} SAVED`); chirp('SAVED'); }
+  catch (e) { toast('SAVE FAILED'); chirp('ERROR'); }
+});
+$('patLoad').addEventListener('click', () => {
+  const n = +$('patSlot').value, j = load('gb1.pattern.' + n, null);
+  confirmQ.cancel();
+  if (!j) { pat = SQ.newPattern(); sq.cursor = 0; toast(`SLOT ${n} EMPTY: NEW`); chirp('EMPTY'); patChanged(); return; }
+  try { pat = SQ.patternFromJSON(j); sq.cursor = 0; toast(`PATTERN ${n} LOADED`); chirp('LOADED'); patChanged(); pushLanePatches(); }
+  catch (e) { toast(`PATTERN ${n} DAMAGED`); chirp('ERROR'); }
+});
+$('patExport').addEventListener('click', () => download(`gb1-pattern-${$('patSlot').value}.json`, SQ.patternToJSON(pat)));
+$('patImport').addEventListener('change', (e) => {
+  const f = e.target.files[0];
+  if (f) f.text().then((txt) => {
+    try { pat = SQ.patternFromJSON(JSON.parse(txt)); sq.cursor = 0; toast('PATTERN IMPORTED'); chirp('LOADED'); patChanged(); pushLanePatches(); }
+    catch (err) { toast('NOT A GB-1 PATTERN'); chirp('ERROR'); msg('Not a GB-1 pattern: ' + err.message); }
+  });
+  e.target.value = '';
+});
+window.addEventListener('keydown', (e) => {         // Space: play / stop the mode's; in ENTRY, Backspace or [ rests, ] ties
+  if (typing(e) || e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+  if (e.key === ' ') {
+    e.preventDefault();
+    if (seqMode === 'step') stepPlayToggle();
+    else if (seqMode === 'chain') chainPlayToggle();
+    else $('playBtn').click();
+  } else if (seqMode === 'step' && sq.entry && (e.key === 'Backspace' || e.key === '[')) { e.preventDefault(); stepRest(); }
+  else if (seqMode === 'step' && sq.entry && e.key === ']') { e.preventDefault(); stepTie(); }
+});
+$('chirps').addEventListener('change', (e) => { state.chirps = e.target.checked; saveSettings(); post({ type: 'chirpOn', on: state.chirps }); });
+
+// the FM-1's own reports on channel 16 (README "Confirmations"), shown as they come
+const REPORT_TEXT = {
+  [RP.CHAIN_QUEUE]: (v) => (v ? `CHAIN NEXT: ${v}` : 'CHAIN NEXT: IN ORDER'), [RP.CHAIN_JUMP]: (v) => `CHAIN JUMP: STEP ${v}`,
+  [RP.CHAIN_STATE]: (v) => (v ? 'CHAIN PLAYING' : 'CHAIN STOPPED'), [RP.CHAIN_STEP]: (v) => `CHAIN STEP ${v}`,
+  [RP.CHAIN_SKIP]: (v) => `CHAIN: SLOT ${v} EMPTY, SKIPPED`, [RP.CHAIN_SAVED]: (v) => `CHAIN ${v} SAVED`,
+  [RP.CHAIN_LOADED]: (v) => `CHAIN ${v} LOADED`, [RP.CHAIN_EMPTY]: (v) => `CHAIN ${v} EMPTY`, [RP.CHAIN_ASK_SAVE]: (v) => `OVERWRITE CHAIN ${v}?`,
+  [RP.CHAIN_ERROR]: (v) => `CHAIN ${v}: ERROR`, [RP.TAKE_SAVED]: (v) => `TAKE ${v} SAVED`, [RP.TAKE_LOADED]: (v) => `TAKE ${v} LOADED`,
+  [RP.TAKE_EMPTY]: (v) => (v ? `SLOT ${v} EMPTY` : 'NO TAKE TO SAVE'), [RP.TAKE_ASK_SAVE]: (v) => (v ? `OVERWRITE TAKE ${v}?` : 'TAKE NOT SAVED?'),
+  [RP.TAKE_ASK_CLEAR]: (v) => `CLEAR TAKE ${v}?`, [RP.TAKE_CLEARED]: (v) => `SLOT ${v} CLEARED`, [RP.TAKE_ERROR]: (v) => `TAKE ${v}: ERROR`,
+  [RP.PAT_SAVED]: (v) => `PATTERN ${v} SAVED`, [RP.PAT_LOADED]: (v) => `PATTERN ${v} LOADED`, [RP.PAT_EMPTY]: (v) => `PATTERN SLOT ${v} EMPTY`,
+  [RP.PAT_ASK_SAVE]: (v) => `OVERWRITE PATTERN ${v}?`, [RP.PAT_ERROR]: (v) => `PATTERN ${v}: ERROR`,
+  [RP.MODE]: (v) => ['RECORD', 'STEP', 'CHAIN'][v] + ' MODE', [RP.TAKE_STATE]: (v) => 'TAKE ' + ['STOPPED', 'ARMED', 'RECORDING', 'PLAYING', 'OVERDUB'][v],
+  [RP.PAT_STATE]: (v) => `PATTERN ${v & 1 ? 'PLAYING' : 'STOPPED'}${v & 2 ? ', ENTRY' : ''}`,
+};
+function fm1Report(code, v) {
+  const t = REPORT_TEXT[code];
+  if (!t) return;
+  fm1Msg(`FM-1: ${t(v)}`);
+  if (window.gb1) window.gb1.fm1Reports.push([code, v]);
+}
 
 // ------------------------------------------------------------------ library
 function msg(t) { $('libMsg').textContent = t; }
@@ -687,12 +1077,16 @@ $('deletePatch').addEventListener('click', () => {
 });
 
 $('grit').checked = state.grit;
+$('chirps').checked = state.chirps;
 $('master').value = state.master;
 $('voices').value = String(state.voices);
 document.querySelectorAll('#modeSeg button').forEach((x) => x.classList.toggle('on', x.dataset.v === state.mode));
 refreshAll();
 fillTakeSlots();
 renderRecorder();
+renderChain();
+renderStep();
+post({ type: 'pattern', bytes: [...pat] });
 initMidi();
 
 // Debug / automation hook (used by the Playwright check; handy from the console too).
@@ -714,4 +1108,6 @@ window.gb1 = {
   recorder,
   midi: (...data) => onMidi({ data: Uint8Array.from(data) }),   // a MIDI message as if from a port (tests)
   patch: () => clone(state.patch),
+  chain: chainPlayer, seq: () => ({ mode: seqMode, ...sq, pattern: SQ.patternToJSON(pat) }), setSeqMode: (m) => setSeqMode(m, false),
+  lastToast: null, chirps: [], fm1Reports: [],
 };

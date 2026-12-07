@@ -28,7 +28,7 @@ typedef struct { uint32_t t; uint8_t type, a, b, layer; } tev_t;
 static tev_t tk_ev[TAKE_MAX] TK_POOL;
 static struct {
     uint32_t n, len, ip, t0, pass, top, used;
-    uint8_t state, once, params, slot, ctx, snap_slot, snap_edited, live_n;
+    uint8_t state, once, params, slot, ctx, snap_slot, snap_edited, live_n, unsaved;
     uint8_t snap[PATCH_BYTES];
     uint8_t pb_held[16], live_held[16];
 } tk;
@@ -44,9 +44,119 @@ static const char *const TS_NAME[5] = {"STOP", "ARMED", "REC", "PLAY", "DUB"};
 #define TK_LOG(...) ((void)0)
 #endif
 
-static void tk_say(const char *s) { msg = s; msg_until = fm1_ms + 1500u; dirty = BANDS_ALL; }
+/* ---- what the FM-1 says it did, three ways (README.md "Confirmations"): a toast in the big font for 2.5 s
+ * (draw_toast), a chirp from an APU of its own, and a CC on channel 16 (code, value) so a computer can log it */
+#define TOAST_MS 2500u
+enum { RP_TAKE_SAVED = 0x14, RP_TAKE_LOADED, RP_TAKE_EMPTY, RP_TAKE_ASK_SAVE, RP_TAKE_ASK_CLEAR, RP_TAKE_CLEARED,
+       RP_TAKE_ERROR,                           /* 0x14..0x1A: value the take slot 1..8 (TAKE_EMPTY 0: nothing to save) */
+       RP_PAT_SAVED = 0x20, RP_PAT_LOADED, RP_PAT_EMPTY, RP_PAT_ASK_SAVE, RP_PAT_ERROR,   /* 0x20..0x24: the pattern slot */
+       RP_MODE, RP_TAKE_STATE, RP_PAT_STATE };  /* 0x25 0 RECORD 1 STEP 2 CHAIN; 0x26 the recorder 0 STOP 1 ARMED 2 REC 3 PLAY 4 DUB;
+                                                   0x27 the pattern, bit 0 playing, bit 1 step entry */
+enum { CH_SAVED, CH_LOADED, CH_EMPTY, CH_TICK, CH_CLEARED, CH_ERROR, CH_RECORD, CH_STEP, CH_CHAIN, NCHIRP };
+typedef struct { uint8_t note, ms, duty, sweep; } cn_t;   /* note 0: a gap; ms 0 ends the chirp */
+static const cn_t CN_SAVED[] = {{72, 70, 2, 0}, {79, 120, 2, 0}, {0, 0, 0, 0}};                   /* rising two-tone */
+static const cn_t CN_LOADED[] = {{64, 110, 2, 0x25}, {0, 0, 0, 0}};                               /* one note, sweeping up */
+static const cn_t CN_EMPTY[] = {{38, 220, 0, 0}, {0, 0, 0, 0}};                                   /* a low buzz */
+static const cn_t CN_TICK[] = {{96, 12, 1, 0}, {0, 0, 0, 0}};                                     /* (again every 300 ms) */
+static const cn_t CN_CLEARED[] = {{84, 50, 1, 0}, {72, 90, 1, 0}, {0, 0, 0, 0}};                  /* a drop of an octave */
+static const cn_t CN_ERROR[] = {{67, 90, 2, 0}, {60, 90, 2, 0}, {52, 160, 2, 0}, {0, 0, 0, 0}};   /* three, falling */
+static const cn_t CN_RECORD[] = {{60, 60, 1, 0}, {0, 40, 0, 0}, {60, 60, 1, 0}, {0, 0, 0, 0}};    /* two low knocks */
+static const cn_t CN_STEP[] = {{72, 35, 2, 0}, {76, 35, 2, 0}, {79, 35, 2, 0}, {84, 35, 2, 0}, {0, 0, 0, 0}};   /* a run up */
+static const cn_t CN_CHAIN[] = {{67, 50, 2, 0}, {72, 50, 2, 0}, {67, 50, 2, 0}, {72, 90, 2, 0}, {0, 0, 0, 0}};   /* a swing */
+static const cn_t *const CHIRP[NCHIRP] = {CN_SAVED, CN_LOADED, CN_EMPTY, CN_TICK, CN_CLEARED, CN_ERROR, CN_RECORD, CN_STEP,
+                                          CN_CHAIN};
+#ifdef GB1_HOST
+static const char *const CHIRP_NAME[NCHIRP] = {"SAVED", "LOADED", "EMPTY", "TICK", "CLEARED", "ERROR", "RECORD", "STEP",
+                                               "CHAIN"};
+#endif
+static struct { const cn_t *p; uint32_t t, tick_t, end; uint8_t on; } chs;
+
+static void chirp_note(const cn_t *n)
+{
+    if (n->note) {
+        int32_t x = period_of((int32_t)n->note << 8, 0);
+        q(CHIRP_DEV, GB_NR10, n->sweep);
+        q(CHIRP_DEV, GB_NR11, (uint32_t)n->duty << 6);
+        q(CHIRP_DEV, GB_NR12, 0xC0);
+        q(CHIRP_DEV, GB_NR13, (uint32_t)x & 0xFFu);
+        q(CHIRP_DEV, GB_NR14, 0x80u | ((uint32_t)x >> 8 & 7u));
+    } else { q(CHIRP_DEV, GB_NR12, 0x08); q(CHIRP_DEV, GB_NR14, 0x80); }   /* (silent, the DAC kept on) */
+}
+static void chirp(uint32_t kind)
+{
+    if (chirp_off || kind >= NCHIRP) return;
+    if (!chs.on) { q(CHIRP_DEV, CHIRP_WAKE, 0); chs.on = 1; }
+    chs.p = CHIRP[kind];
+    chs.t = fm1_ms;
+    if (kind == CH_TICK) chs.tick_t = fm1_ms;
+    chirp_note(chs.p);
+#ifdef GB1_HOST
+    printf("%6u ms  chirp %s\n", fm1_ms, CHIRP_NAME[kind]);
+#endif
+}
+static int cfm_waiting(void);
+static void chirp_run(void)                     /* the main loop: the chirp's next note; ticks while a question waits */
+{
+    if (chs.p && fm1_ms - chs.t >= chs.p->ms) {
+        chs.p++;
+        chs.t = fm1_ms;
+        if (!chs.p->ms) { chirp_note(chs.p); chs.p = 0; chs.end = fm1_ms; }
+        else chirp_note(chs.p);
+    }
+    if (!chs.p && cfm_waiting() && fm1_ms - chs.tick_t >= 300u) chirp(CH_TICK);
+    if (chs.on && !chs.p && !cfm_waiting() && fm1_ms - chs.end > 300u) { q(CHIRP_DEV, CHIRP_SLEEP, 0); chs.on = 0; }
+}
+
+static void report(uint32_t code, uint32_t v)   /* CC code on channel 16, and its chirp */
+{
+    static const uint8_t K[] = {CH_SAVED, CH_LOADED, CH_EMPTY, CH_TICK, CH_TICK, CH_CLEARED, CH_ERROR};
+    out16(code, v);
+#ifdef GB1_HOST
+    printf("%6u ms  report %02X %u\n", fm1_ms, code, v);
+#endif
+    if (code >= RP_TAKE_SAVED && code <= RP_TAKE_ERROR) chirp(K[code - RP_TAKE_SAVED]);
+    else if (code >= RP_PAT_SAVED && code <= RP_PAT_ERROR) {
+        static const uint8_t KP[] = {CH_SAVED, CH_LOADED, CH_EMPTY, CH_TICK, CH_ERROR};
+        chirp(KP[code - RP_PAT_SAVED]);
+    } else if (code == RP_MODE) chirp(v == 1u ? CH_STEP : v == 2u ? CH_CHAIN : CH_RECORD);
+}
+
+static void tk_say(const char *s)
+{
+    msg = s; msg_until = fm1_ms + TOAST_MS; dirty = BANDS_ALL;
+#ifdef GB1_HOST
+    printf("%6u ms  say %s\n", fm1_ms, s);
+#endif
+}
+static char say_buf[32];
+static void tk_sayn(const char *a, uint32_t n, const char *b, uint32_t ms)   /* "TAKE 3 SAVED": a word with a slot */
+{
+    if (ms < TOAST_MS) ms = TOAST_MS;
+    char *p = say_buf, *e = say_buf + sizeof say_buf - 1;
+    while (*a && p < e) *p++ = *a++;
+    if (n >= 10u && p < e) *p++ = (char)('0' + n / 10u);
+    if (p < e) *p++ = (char)('0' + n % 10u);
+    while (*b && p < e) *p++ = *b++;
+    *p = 0;
+    msg = say_buf; msg_until = fm1_ms + ms; dirty = BANDS_ALL;
+#ifdef GB1_HOST
+    printf("%6u ms  say %s\n", fm1_ms, say_buf);
+#endif
+}
+
+/* two presses for anything that overwrites or empties a kept slot: the first asks, a second within 3 s does it */
+enum { CF_NONE, CF_TAKE_SAVE, CF_TAKE_CLEAR, CF_PAT_SAVE, CF_CHAIN_SAVE, CF_CHAIN_PLAY };
+static struct { uint8_t what, slot; uint32_t until; } cfm;
+static int cfm_waiting(void) { return cfm.what != CF_NONE && (int32_t)(cfm.until - fm1_ms) > 0; }
+static int confirmed(uint32_t what, uint32_t slot)   /* 1: go ahead (asked already); 0: this press only asks */
+{
+    if (cfm.what == what && cfm.slot == slot && (int32_t)(cfm.until - fm1_ms) > 0) { cfm.what = CF_NONE; return 1; }
+    cfm.what = (uint8_t)what; cfm.slot = (uint8_t)slot; cfm.until = fm1_ms + 3000u;
+    return 0;
+}
 static void tk_set_state(uint32_t s)
 {
+    if (tk.state != s) out16(RP_TAKE_STATE, s);
     tk.state = (uint8_t)s;
     dirty = BANDS_ALL;
     TK_LOG("%6u ms  take %s, %u events, %u ms, layer %u\n", fm1_ms, TS_NAME[s], tk.n, tk.len, tk.top);
@@ -104,6 +214,7 @@ static void tk_apply(const tev_t *e)            /* playback: one event, through 
 
 static void tk_full(void);
 static void tk_run(void);
+static int chain_next(void);
 
 static void tk_put(uint32_t t, uint32_t type, uint32_t a, uint32_t b)   /* in time order; already "played" */
 {
@@ -141,6 +252,7 @@ static void tk_end_rec(int play)                /* close the take: its length is
 {
     tk.len = fm1_ms - tk.t0;
     if (!tk.len) tk.len = 1;
+    tk.unsaved = 1;
     tk_close_held(tk.len);
     if (play) tk_start_play();
     else tk_stop();
@@ -150,6 +262,7 @@ static void tk_end_dub(int play)
 {
     uint32_t pos = fm1_ms - tk.pass;
     tk_close_held(pos < tk.len ? pos : tk.len);
+    tk.unsaved = 1;
     tk_set_state(TS_PLAY);
     if (!play) tk_stop();
 }
@@ -208,9 +321,33 @@ static void tk_rec_button(void)
     case TS_STOP: tk_set_state(TS_ARMED); break;
     case TS_ARMED: tk_set_state(TS_STOP); break;
     case TS_REC: tk_end_rec(1); break;
-    case TS_PLAY: tk.top++; tk.live_n = 0; memset(tk.live_held, 0, sizeof tk.live_held); tk_set_state(TS_DUB); break;
+    case TS_PLAY:                               /* an overdub on the take looping, said loud: not a new take */
+        tk.top++; tk.live_n = 0; memset(tk.live_held, 0, sizeof tk.live_held); tk_set_state(TS_DUB);
+        tk_say("OVERDUB  HOLD REC: NEW");
+        break;
     case TS_DUB: tk_end_dub(1); break;
     }
+}
+
+static void tk_drop_top(void)                   /* the last overdub layer's events go */
+{
+    uint32_t i, m = 0;
+    tk.params = 0;
+    for (i = 0; i < tk.n; i++)
+        if (tk_ev[i].layer != tk.top) { tk_ev[m++] = tk_ev[i]; if (tk_ev[i].type >= TK_SLOT) tk.params = 1; }
+    tk.n = m;
+    if (tk.top) tk.top--;
+}
+
+static void tk_rec_new(void)                    /* REC held while a take loops: a new take instead of an overdub. The
+                                                   layer just begun goes, playback stops, REC arms */
+{
+    if (tk.state == TS_DUB) { tk_end_dub(0); tk_drop_top(); }
+    else if (tk.state == TS_PLAY) tk_stop();
+    else return;
+    tk_set_state(TS_ARMED);
+    tk_say("NEW TAKE: ARMED");
+    chirp(CH_RECORD);                           /* (heard: the REC hold took) */
 }
 
 static void tk_play_button(void)
@@ -234,6 +371,11 @@ static void tk_run(void)                        /* the main loop, each time roun
         if (pos < tk.len) return;
         tk_release();                           /* the end of the take */
         if (tk.state == TS_DUB) tk_close_held(tk.len);
+        if (chain_on) {                         /* a chain: the take again, or the next step's, from this very ms */
+            if (tk.state == TS_DUB) { tk_end_dub(1); tk.unsaved = 1; }
+            if (!chain_next()) return;
+            continue;
+        }
         if (tk.once) { if (tk.state == TS_DUB) tk_end_dub(0); else tk_stop(); return; }
         tk.pass += tk.len;
         if (now - tk.pass >= tk.len) tk.pass = now;   /* (far behind, after a flash save: start again now) */
@@ -243,16 +385,13 @@ static void tk_run(void)                        /* the main loop, each time roun
     }
 }
 
+static void tk_drop_top(void);
 static void tk_undo(void)                       /* the last overdub layer goes */
 {
-    uint32_t i, m = 0, pos;
+    uint32_t pos;
     if (tk.state == TS_REC || tk.state == TS_DUB || tk.state == TS_ARMED) return;
     if (!tk.top) { tk_say("NOTHING TO UNDO"); return; }
-    tk.params = 0;
-    for (i = 0; i < tk.n; i++)
-        if (tk_ev[i].layer != tk.top) { tk_ev[m++] = tk_ev[i]; if (tk_ev[i].type >= TK_SLOT) tk.params = 1; }
-    tk.n = m;
-    tk.top--;
+    tk_drop_top();
     tk_release();
     pos = fm1_ms - tk.pass;
     for (tk.ip = 0; tk.state == TS_PLAY && tk.ip < tk.n && tk_ev[tk.ip].t <= pos; tk.ip++)
@@ -314,19 +453,21 @@ static uint32_t tk_save(uint32_t s)             /* 0 kept; 4 erase failed; 5 wri
     if (store_write(at + sizeof h, tk_words, nw * 4u)) return 5;
     if (store_write(at, &h, sizeof h)) return 5;
     tk_scan();
+    tk.unsaved = 0;
     TK_LOG("%6u ms  take saved to slot %u: %u events, %u words\n", fm1_ms, s + 1u, tk.n, nw);
     return 0;
 }
 
-static int tk_load(uint32_t s)                  /* 0 loaded; -1 nothing whole there */
+static int tk_read(uint32_t s, int chain)       /* 0 loaded; -1 nothing whole there. chain: as the next step of a
+                                                   chain plays (the state left as it is, playback not stopped) */
 {
     take_head_t h;
     uint32_t i, n = 0, t = 0, at = TAKE_AT + s * TAKE_SLOT_LEN;
-    if (tk.state == TS_REC || tk.state == TS_DUB) return -1;
+    if (s >= TAKE_SLOTS) return -1;
     if (store_read(at, &h, sizeof h) || h.magic != TAKE_MAGIC || h.ver != TAKE_VER || !h.nw || h.nw > TAKE_WORDS ||
         !h.len || store_read(at + sizeof h, tk_words, h.nw * 4u) || crc(tk_words, h.nw * 4u) != h.crc)
         return -1;
-    if (tk.state == TS_PLAY) tk_stop();
+    if (tk.state == TS_PLAY && !chain) tk_stop();
     tk.params = 0;
     for (i = 0; i < h.nw; i++) {
         uint32_t w = tk_words[i], type = w >> 14 & 7u;
@@ -347,16 +488,64 @@ static int tk_load(uint32_t s)                  /* 0 loaded; -1 nothing whole th
     memcpy(tk.snap, h.snap, PATCH_BYTES);
     patch_sane(tk.snap);
     tk.ip = 0;
-    tk_set_state(TS_STOP);
+    tk.unsaved = 0;
+    if (!chain) tk_set_state(TS_STOP);
     TK_LOG("%6u ms  take loaded from slot %u: %u events, %u ms\n", fm1_ms, s + 1u, tk.n, tk.len);
     return 0;
+}
+static int tk_load(uint32_t s) { return tk.state == TS_REC || tk.state == TS_DUB ? -1 : tk_read(s, 0); }
+
+static uint32_t tk_clear(uint32_t s)            /* the slot's take gone from flash (the take in RAM stays) */
+{
+    uint32_t off;
+    for (off = 0; off < TAKE_SLOT_LEN; off += 0x1000u) {
+        platform_poll();
+        if (store_erase(TAKE_AT + s * TAKE_SLOT_LEN + off)) return 4;
+    }
+    tk_scan();
+    TK_LOG("%6u ms  take slot %u cleared\n", fm1_ms, s + 1u);
+    return 0;
+}
+
+/* the TAKE page: SAVE stores (twice over a kept take), SEL loads, K4 (CLEAR) turned twice empties the slot */
+static void tk_save_button(void)
+{
+    uint32_t s = tk.slot, r;
+    if (tk.state == TS_REC || tk.state == TS_DUB || tk.state == TS_ARMED || !tk.n) {
+        tk_say("NO TAKE TO SAVE"); report(RP_TAKE_EMPTY, 0); return;
+    }
+    if ((tk.used >> s & 1u) && !confirmed(CF_TAKE_SAVE, s)) {
+        tk_sayn("OVERWRITE TAKE ", s + 1u, "? SAVE AGAIN", 3000u); report(RP_TAKE_ASK_SAVE, s + 1u); return;
+    }
+    r = tk_save(s);
+    if (!r) { tk_sayn("TAKE ", s + 1u, " SAVED", 0); report(RP_TAKE_SAVED, s + 1u); }
+    else { tk_say(r == 6u ? "NO TAKE TO SAVE" : r == 7u ? "TAKE TOO LONG" : "SAVE FAILED"); report(RP_TAKE_ERROR, s + 1u); }
+}
+static void tk_load_button(void)
+{
+    uint32_t s = tk.slot;
+    cfm.what = CF_NONE;
+    if (!tk_load(s)) { tk_sayn("TAKE ", s + 1u, " LOADED", 0); report(RP_TAKE_LOADED, s + 1u); }
+    else if (tk.used >> s & 1u) { tk_sayn("TAKE ", s + 1u, " DAMAGED", 0); report(RP_TAKE_ERROR, s + 1u); }
+    else { tk_sayn("SLOT ", s + 1u, " EMPTY", 0); report(RP_TAKE_EMPTY, s + 1u); }
+}
+static void tk_clear_knob(void)
+{
+    uint32_t s = tk.slot;
+    if (!(tk.used >> s & 1u)) { tk_sayn("SLOT ", s + 1u, " EMPTY", 0); report(RP_TAKE_EMPTY, s + 1u); return; }
+    if (!confirmed(CF_TAKE_CLEAR, s)) {
+        tk_sayn("CLEAR TAKE ", s + 1u, "? TURN AGAIN", 3000u); report(RP_TAKE_ASK_CLEAR, s + 1u); return;
+    }
+    if (tk_clear(s)) { tk_say("CLEAR FAILED"); report(RP_TAKE_ERROR, s + 1u); }
+    else { tk_sayn("SLOT ", s + 1u, " CLEARED", 0); report(RP_TAKE_CLEARED, s + 1u); }
 }
 
 static int32_t tk_knob_get(uint32_t k) { return k == 0u ? (int32_t)tk.slot + 1 : k == 1u ? (int32_t)tk.once : 0; }
 static void tk_knob_set(uint32_t k, int32_t v)
 {
-    if (k == 0u) tk.slot = (uint8_t)(v - 1);
+    if (k == 0u) { tk.slot = (uint8_t)(v - 1); cfm.what = CF_NONE; }
     else if (k == 1u) tk.once = v != 0;
+    else if (k == 3u && v) tk_clear_knob();     /* (CLEAR: either way; the knob reads 0 again) */
 }
 
 static void tk_init(void)

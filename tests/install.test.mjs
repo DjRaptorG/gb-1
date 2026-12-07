@@ -109,7 +109,11 @@ check('the page\'s stock V15 SHA-256 is the file\'s', hex(stBytes) === PACKAGES.
 check('the GB-1 package identity is FM-1_935', productOf(gbBytes) === 'FM-1_935');
 check('the stock package identity is FM-1_015', productOf(stBytes) === 'FM-1_015');
 const gb = await verifyPackage(gbBytes, PACKAGES.gb1);
-check('verifyPackage accepts GB-1 0.2', gb.product === 'FM-1_935' && gb.image.length === gbBytes.length - 20);
+check(`verifyPackage accepts ${PACKAGES.gb1.name} (the latest)`, gb.product === 'FM-1_935' && gb.image.length === gbBytes.length - 20);
+const prevBytes = file(PACKAGES.gb1prev.file);
+check(`the previous release (${PACKAGES.gb1prev.name}) is still served, its SHA-256 pinned`, hex(prevBytes) === PACKAGES.gb1prev.sha256 &&
+  PACKAGES.gb1prev.version !== PACKAGES.gb1.version);
+check('... and verifies', (await verifyPackage(prevBytes, PACKAGES.gb1prev)).product === 'FM-1_935');
 const st = await verifyPackage(stBytes, PACKAGES.stock);
 check('verifyPackage accepts stock V15', st.product === 'FM-1_015');
 const bad = gbBytes.slice(); bad[5000] ^= 1;

@@ -9,6 +9,7 @@ class GB1Processor extends AudioWorkletProcessor {
     this.scopePos = 0;
     this.sinceViz = 0;
     this.port.onmessage = (e) => this.onMessage(e.data);
+    this.synth.onStep = (step) => this.port.postMessage({ type: 'seqStep', step });
   }
 
   onMessage(m) {
@@ -25,6 +26,11 @@ class GB1Processor extends AudioWorkletProcessor {
       case 'grit': s.setGrit(m.on); break;
       case 'master': s.setMaster(m.value); break;
       case 'allOff': s.allOff(); break;
+      case 'chirp': s.chirp(m.name); break;
+      case 'chirpOn': s.chirpOn = !!m.on; break;
+      case 'pattern': s.setPattern(Uint8Array.from(m.bytes)); break;
+      case 'lanePatches': s.setLanePatches(m.lanes, m.drums); break;
+      case 'seqPlay': if (m.on) s.seqStart(); else s.seqStop(); this.port.postMessage({ type: 'seqState', playing: s.seq.playing }); break;
       default: break;
     }
   }
