@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GB-1</title>
+  <meta name="description" content="GB-1: a playable Game Boy (DMG) sound-chip synthesizer in the browser.">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <main class="gb" id="app">
+    <header class="brand">
+      <h1>GB-1</h1>
+      <p class="tag">DMG sound-chip synth</p>
+    </header>
+
+    <section class="bezel" aria-label="Display">
+      <div class="bezel-top"><span class="led" id="led" title="Audio running"></span><span>DOT MATRIX WITH STEREO SOUND</span></div>
+      <div class="lcd">
+        <div class="lcd-row">
+          <span id="lcdNum">01</span>
+          <span id="lcdName" class="lcd-name">THIN LEAD</span>
+          <span id="lcdMode">AUTH</span>
+        </div>
+        <canvas id="scope" width="640" height="160" aria-label="Oscilloscope"></canvas>
+        <div class="meters" id="meters">
+          <div class="meter"><span>1</span><i></i></div>
+          <div class="meter"><span>2</span><i></i></div>
+          <div class="meter"><span>3</span><i></i></div>
+          <div class="meter"><span>4</span><i></i></div>
+        </div>
+        <div class="lcd-row small"><span id="lcdInfo">OCT 4</span><span id="lcdMidi">MIDI --</span></div>
+      </div>
+    </section>
+
+    <section class="panel transport" aria-label="Patch and play settings">
+      <div class="patch-nav">
+        <button class="pill" id="prevPatch" aria-label="Previous patch">&#9664;</button>
+        <select id="patchSelect" aria-label="Patch"></select>
+        <button class="pill" id="nextPatch" aria-label="Next patch">&#9654;</button>
+      </div>
+      <div class="row wrap">
+        <div class="seg" id="modeSeg" role="group" aria-label="Mode">
+          <button data-v="authentic" class="on">AUTHENTIC</button><button data-v="poly">POLY</button>
+        </div>
+        <label class="mini">VOICES
+          <select id="voices"><option>2</option><option>3</option><option>4</option><option selected>6</option><option>8</option></select>
+        </label>
+        <label class="mini check"><input type="checkbox" id="grit" checked> DMG GRIT</label>
+      </div>
+      <div class="row wrap">
+        <label class="mini grow">MASTER <input type="range" id="master" min="0" max="7" value="7"></label>
+        <div class="octave">
+          <button class="pill" id="octDown" aria-label="Octave down">OCT -</button>
+          <button class="pill" id="octUp" aria-label="Octave up">OCT +</button>
+        </div>
+        <button class="pill ab" id="panic" title="All notes off">PANIC</button>
+      </div>
+      <div class="row wrap">
+        <label class="mini grow">MIDI IN <select id="midiIn"><option value="">(off)</option></select></label>
+        <label class="mini">BEND <select id="bendRange"><option>1</option><option selected>2</option><option>7</option><option>12</option><option>24</option></select></label>
+      </div>
+    </section>
+
+    <section class="keyboard-wrap" aria-label="Keyboard">
+      <div class="keyboard" id="keyboard"></div>
+      <p class="hint">Keys: Z S X D C V... and Q 2 W 3 E... &nbsp; Octave: - / = or Left / Right &nbsp; Patch: Up / Down</p>
+    </section>
+
+    <section class="panel editor" aria-label="Patch editor">
+      <div class="tabs" id="tabs" role="tablist">
+        <button data-tab="ch1" class="on">CH1 PULSE</button>
+        <button data-tab="ch2">CH2 PULSE</button>
+        <button data-tab="ch3">CH3 WAVE</button>
+        <button data-tab="ch4">CH4 NOISE</button>
+        <button data-tab="mod">MOD</button>
+      </div>
+      <div id="editorBody"></div>
+      <div id="waveEditor" class="wave-editor" hidden>
+        <canvas id="waveCanvas" width="512" height="192" aria-label="Wave drawer"></canvas>
+        <div class="row wrap" id="wavePresets"></div>
+      </div>
+    </section>
+
+    <section class="panel library" aria-label="Patch library">
+      <h2>LIBRARY</h2>
+      <div class="row wrap">
+        <label class="mini grow">NAME <input type="text" id="patchName" maxlength="12" spellcheck="false"></label>
+        <button class="pill ab" id="savePatch">SAVE TO USER</button>
+      </div>
+      <div class="row wrap">
+        <button class="pill" id="exportBank">EXPORT BANK</button>
+        <button class="pill" id="exportPatch">EXPORT PATCH</button>
+        <label class="pill file">IMPORT JSON<input type="file" id="importFile" accept=".json,application/json" hidden></label>
+        <button class="pill" id="deletePatch">DELETE USER PATCH</button>
+      </div>
+      <p class="hint" id="libMsg">User patches are kept in this browser. Export a bank to keep them safe.</p>
+      <details>
+        <summary>Patch bytes (64-byte firmware frame)</summary>
+        <code id="patchHex" class="hex"></code>
+      </details>
+    </section>
+
+    <footer>
+      <p>GB-1 by Amy (DjRaptorG) for Rai</p>
+      <p class="hint">Emulated DMG APU, 4,194,304 Hz master clock, in an AudioWorklet. Not affiliated with Nintendo.</p>
+    </footer>
+  </main>
+
+  <div class="start" id="start">
+    <button id="startBtn" class="start-btn">PRESS START</button>
+    <p>Tap to turn on the sound</p>
+  </div>
+
+  <script type="module" src="js/ui.js"></script>
+</body>
+</html>
