@@ -184,7 +184,7 @@ class Voice {
     // DACs on, volume 0: a GB driver keeps DACs enabled between notes to avoid pops.
     a.write(REG.NR12, 0x08); a.write(REG.NR22, 0x08); a.write(REG.NR42, 0x08);
     a.write(REG.NR30, 0x80); a.write(REG.NR32, 0x00);
-    a.hpL = a._lastL(); a.hpR = a._lastR(); // output capacitor already charged
+    a.settle(); // output capacitor already charged
     this.note = -1; this.gate = false; this.idle = true;
     this.offTick = -1e9; this.startOrder = 0;
     this.queue = []; // delayed channel events {at, ch, kind, note, vel}
@@ -217,8 +217,11 @@ class Voice {
   }
 
   start(note, vel, legato) {
-    const p = this.patch;
+    const p = this.patch, wasIdle = this.idle;
     if (!legato) { this.applyPatchStatic(); this.startOrder = ++this.s.order; }
+    // Asleep, a real DMG's capacitor would have settled to the new NR51 long ago: no thump on the first note
+    // after a patch change. Same as the firmware's voice_start (CTL_SETTLE).
+    if (wasIdle) this.apu.settle();
     this.idle = false; this.gate = true;
     const prev = this.s.lastNote;
     this.note = note;

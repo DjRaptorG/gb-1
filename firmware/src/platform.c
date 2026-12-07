@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Dinghy's platform: everything an FM-1 firmware needs before it can be fun, taken unchanged from
  * SLOOP / Felucca / sloopDX and wired up here, as SID-1 1.0.1 has it. GB-1's changes: its name and identity,
- * its flash store (0xB0000), and the host build's switch (GB1_HOST). You should not need to touch this file.
+ * its flash store (0xB0000) and take slots (0xB4000), and the host build's switch (GB1_HOST). You should not need to touch this file.
  *
  *   boot + boot guard   a firmware that crashes at boot falls back to the USB rescue, then to the ROM
  *   USB rescue          OCT- held at power-on: no audio, only the updater (the web installer still works)
@@ -75,8 +75,10 @@ static volatile uint32_t fm1_ms;                /* milliseconds since power-on (
 #define STORE_AT 0x000B0000u                    /* GB-1's library and settings: past OPN-1's (0x97000) and SID-1's
                                                    (0xA7000..0xB0000), so all three survive a switch */
 #define STORE_LEN (16u * 1024u)
+#define TAKE_AT 0x000B4000u                     /* GB-1's take slots (gb1_take.c): 8 x 8 KiB, in Felucca's main store */
+#define TAKE_LEN (64u * 1024u)
 #define FL_RANGE_OK(off, n) (FL_IN(off, n, FL_OTA_LO, FL_OTA_HI) || FL_IN(off, n, SETTINGS_AT, SETTINGS_AT + 0x1000u) || \
-                             FL_IN(off, n, STORE_AT, STORE_AT + STORE_LEN))
+                             FL_IN(off, n, STORE_AT, STORE_AT + STORE_LEN) || FL_IN(off, n, TAKE_AT, TAKE_AT + TAKE_LEN))
 #include "fm1_flash.h"
 static uint8_t flash_ok;
 static int st_read(uint32_t off, void *dst, uint32_t n)

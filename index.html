@@ -12,6 +12,7 @@
     <header class="brand">
       <h1>GB-1</h1>
       <p class="tag">DMG sound-chip synth</p>
+      <a class="tag install-link" href="install.html">Install on an FM-1</a>
     </header>
 
     <section class="bezel" aria-label="Display">
@@ -60,11 +61,47 @@
         <label class="mini grow">MIDI IN <select id="midiIn"><option value="">(off)</option></select></label>
         <label class="mini">BEND <select id="bendRange"><option>1</option><option selected>2</option><option>7</option><option>12</option><option>24</option></select></label>
       </div>
+      <div class="fm1-box" id="fm1Box" hidden>
+        <p class="fm1-status"><strong id="fm1Status">FM-1 connected</strong></p>
+        <p class="hint">Its keys and knobs play and edit this page. To hear only the browser, set LOCAL OFF on the FM-1:
+          GLO, GLO again (MASTER), knob 2. The FM-1's patch follows here as you edit on it.</p>
+        <div class="row wrap">
+          <button class="pill" id="fm1Pull" title="Read the patch playing on the FM-1">GET FM-1 PATCH</button>
+          <button class="pill" id="fm1Push" title="Play this patch on the FM-1 (not stored)">SEND TO FM-1</button>
+          <label class="mini">SLOT <input type="number" id="fm1Slot" min="1" max="128" value="1"></label>
+          <button class="pill" id="fm1Store" title="Store this patch in the FM-1's library slot and keep it in flash">STORE IN FM-1 SLOT</button>
+        </div>
+        <p class="hint" id="fm1Msg"></p>
+      </div>
     </section>
+
 
     <section class="keyboard-wrap" aria-label="Keyboard">
       <div class="keyboard" id="keyboard"></div>
       <p class="hint">Keys: Z S X D C V... and Q 2 W 3 E... &nbsp; Octave: - / = or Left / Right &nbsp; Patch: Up / Down</p>
+    </section>
+
+    <section class="panel recorder" aria-label="Recorder">
+      <h2>RECORDER</h2>
+      <div class="row wrap">
+        <button class="pill ab rec-btn" id="recBtn" title="Arm, record, overdub">&#9679; REC</button>
+        <button class="pill" id="playBtn" title="Play or stop the take">&#9654; PLAY</button>
+        <div class="seg" id="loopSeg" role="group" aria-label="Loop or once">
+          <button data-v="loop" class="on">LOOP</button><button data-v="once">ONCE</button>
+        </div>
+        <button class="pill" id="undoBtn" title="Remove the last overdub">UNDO DUB</button>
+      </div>
+      <p class="rec-status" id="recStatus" aria-live="polite">NO TAKE</p>
+      <div class="row wrap">
+        <label class="mini">TAKE SLOT <select id="takeSlot"></select></label>
+        <button class="pill" id="takeSave">SAVE TAKE</button>
+        <button class="pill" id="takeLoad">LOAD TAKE</button>
+        <button class="pill" id="takeExport">EXPORT TAKE</button>
+        <label class="pill file">IMPORT TAKE<input type="file" id="takeImport" accept=".json,application/json" hidden></label>
+      </div>
+      <p class="hint">REC arms; recording starts with the first note. REC again closes the take and loops it, PLAY closes
+        it and stops. REC while it plays overdubs a new layer; UNDO DUB removes the last one. Takes are kept in this
+        browser (8 slots) and export as JSON. The FM-1 firmware records the same way on its REC and PLAY buttons.</p>
     </section>
 
     <section class="panel editor" aria-label="Patch editor">
@@ -103,6 +140,7 @@
 
     <footer>
       <p>GB-1 by <a href="https://github.com/DjRaptorG">Amy (DjRaptorG)</a> for <a href="https://github.com/tsali">Rai</a></p>
+      <p><a href="install.html">Install GB-1 on an M-VAVE FM-1</a> (Chrome or Edge, over USB)</p>
       <p class="hint">Emulated DMG APU, 4,194,304 Hz master clock, in an AudioWorklet. Not affiliated with Nintendo.</p>
     </footer>
   </main>

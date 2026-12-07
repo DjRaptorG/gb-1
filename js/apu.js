@@ -409,6 +409,8 @@ export class APU {
       (!this.ch3.enabled || this.ch3.level === 0) &&
       Math.abs(this.hpL - this._lastL()) < 1e-4 && Math.abs(this.hpR - this._lastR()) < 1e-4;
   }
+  /** The output capacitor already charged to the current routing (no thump), the low-pass at rest. C gb_apu_settle. */
+  settle() { this.hpL = this._lastL(); this.hpR = this._lastR(); this.lpL = 0; this.lpR = 0; }
   _lastL() { return this._steadyLevel(this.nr51 >> 4, this.volL); }
   _lastR() { return this._steadyLevel(this.nr51 & 15, this.volR); }
   _steadyLevel(pan, vol) {

@@ -14,8 +14,11 @@
  *   pages        HOME pulse 1 (again: sweep), ENV pulse 2 (again: tune), EDIT wave (again: draw), FX noise
  *                (again: noise 2), LFO mod, ARP arpeggio (again: patch), GLO global (again: master). Four knobs
  *                each; SEL turns the page's channel on or off; ALGORITHM picks the channel on TUNE, the arpeggio's
- *                notes on ARP, the shape on WAVE, the step on DRAW; SELECT steps through the pages; PLAY: all off
+ *                notes on ARP, the shape on WAVE, the step on DRAW; SELECT steps through the pages
+ *   REC PLAY     the take recorder (gb1_take.c): record what is played, loop it, overdub; SEQ its page (TAKE)
  *   OCT- OCT+    the octave
+ *   MIDI out     the keys as notes and the knobs as the README's CCs on channel 1, so the FM-1 can play the web
+ *                synth; LOCAL OFF (GLO again) silences the FM-1's own sound
  *
  * The main loop never touches the APUs: it queues register writes (wq_*), which the audio interrupt applies
  * before it renders, as SID-1 does. */
@@ -57,6 +60,7 @@ static uint8_t awake[NV_MAX];                   /* the interrupt's own: rendered
 static gb_clock_t clk;
 static uint16_t cyc[HALF_FRAMES];
 static volatile uint32_t grit = 1;              /* main loop -> interrupt: 1 = DMG grit, 0 = clean */
+static volatile uint32_t local_off;             /* main loop -> interrupt: 1 = LOCAL OFF, the FM-1 only a controller */
 static volatile int32_t gain_q12 = 4915;        /* main loop -> interrupt: the voices' gain (js render) */
 static volatile uint32_t ch_stat[NV_MAX][4];    /* interrupt -> main loop: gb_apu_status, as of stat_seq */
 static volatile uint32_t stat_seq[NV_MAX];      /* wq_r + 1 when the status was taken (0: never) */
@@ -111,7 +115,7 @@ static void app_audio(int32_t *out, uint32_t n)
         quiet_seq[v] = gb_apu_quiet(a) ? r : 0u;
     }
     meter = pk;
-    for (i = 0; i < 2u * n; i++) out[i] = settle ? 0 : knee(out[i]);
+    for (i = 0; i < 2u * n; i++) out[i] = settle || local_off ? 0 : knee(out[i]);
     if (settle) settle--;
     dt = fm1_ticks() - t0;
     if (dt > load_ticks) load_ticks = dt;
@@ -247,12 +251,16 @@ static int32_t slot_step(uint32_t from, int32_t turn)   /* the next used slot th
 #define STORE_AT 0x000B0000u
 #define STORE_LEN (16u * 1024u)
 #endif
+#ifndef TAKE_AT                                 /* the take slots (gb1_take.c): 8 x 8 KiB after the library */
+#define TAKE_AT 0x000B4000u
+#define TAKE_LEN (64u * 1024u)
+#endif
 #define STORE_MAGIC 0x4C314247u                 /* "GB1L" */
 #define STORE_VER (PATCH_BYTES | 1u << 24)
 typedef struct { uint32_t magic, ver, len, crc; } store_head_t;
 
 #ifdef GB1_HOST                                 /* host: the flash as a RAM array (one run) */
-static uint8_t host_flash[STORE_LEN];
+static uint8_t host_flash[TAKE_AT + TAKE_LEN - STORE_AT];
 static int store_erase(uint32_t off) { uint32_t i; for (i = 0; i < 0x1000u; i++) host_flash[off - STORE_AT + i] = 0xFF; return 0; }
 static int store_write(uint32_t off, const void *p, uint32_t n) { const uint8_t *b = p; while (n--) host_flash[off++ - STORE_AT] &= *b++; return 0; }
 static int store_read(uint32_t off, void *p, uint32_t n) { uint8_t *b = p; while (n--) *b++ = host_flash[off++ - STORE_AT]; return 0; }
@@ -513,7 +521,7 @@ static void voice_start(uint32_t v, uint32_t note, uint32_t vel, int legato)
     if (was_idle) ctl(v, CTL_WAKE);
     if (!legato) { apply_static(v); w->start_order = ++order; }
     if (was_idle) ctl(v, CTL_SETTLE);           /* (asleep, its capacitor had time to settle to the new NR51: no
-                                                   thump. js renders the step; a real DMG would not) */
+                                                   thump, as on a real DMG. js Voice.start does the same) */
     w->idle = 0;
     w->gate = 1;
     w->note = (int32_t)note;
@@ -685,7 +693,7 @@ static void all_off(void)
 /* ---- settings, in the store's last sector, apart from the library */
 #define SET_AT (STORE_AT + STORE_LEN - 0x1000u)
 #define SET_MAGIC 0x53314247u                   /* "GB1S" */
-typedef struct { uint8_t mode, poly_n, grit, bend_range, master, slot, pad[2]; } settings_t;
+typedef struct { uint8_t mode, poly_n, grit, bend_range, master, slot, local_off, pad; } settings_t;   /* (0.1: local_off 0) */
 
 static uint32_t settings_keep(void)             /* 0 kept; 4 erase failed; 5 write failed */
 {
@@ -693,7 +701,7 @@ static uint32_t settings_keep(void)             /* 0 kept; 4 erase failed; 5 wri
     uint32_t h[2];
     memset(&s, 0, sizeof s);
     s.mode = (uint8_t)mode; s.poly_n = (uint8_t)poly_n; s.grit = (uint8_t)grit; s.bend_range = (uint8_t)bend_range;
-    s.master = (uint8_t)master; s.slot = (uint8_t)cur_slot;
+    s.master = (uint8_t)master; s.slot = (uint8_t)cur_slot; s.local_off = (uint8_t)local_off;
     h[0] = SET_MAGIC;
     h[1] = crc(&s, sizeof s);
     if (store_erase(SET_AT)) return 4;
@@ -720,7 +728,7 @@ static void settings_init(void)                 /* what was kept if it is whole,
     int kept = !store_read(SET_AT, h, sizeof h) && h[0] == SET_MAGIC && !store_read(SET_AT + sizeof h, &s, sizeof s) &&
                crc(&s, sizeof s) == h[1] && s.mode < NMODE && s.poly_n >= 1u && s.poly_n <= NV_MAX && s.bend_range <= 24u &&
                s.master <= 7u;
-    if (kept) { grit = s.grit ? 1u : 0u; bend_range = s.bend_range; master = s.master; }
+    if (kept) { grit = s.grit ? 1u : 0u; bend_range = s.bend_range; master = s.master; local_off = s.local_off ? 1u : 0u; }
     set_mode(kept ? s.mode : MODE_AUTH, kept ? s.poly_n : 6u);
     cur_slot = kept && slot_used(s.slot) ? s.slot : first;
     unpack(&cur, lib[cur_slot]);
@@ -766,22 +774,28 @@ static void cc_patch(uint32_t cc, uint32_t v)   /* the README's map; 1 if it cha
     dirty = BANDS_ALL;
 }
 
+/* the take recorder's events (gb1_take.c); live input is logged with tk_in before it acts */
+enum { TK_WAIT, TK_ON, TK_OFF, TK_SLOT, TK_CC, TK_BEND, TK_KNOB, TK_CTX };
+static void tk_in(uint32_t type, uint32_t a, uint32_t b);
+static void tk_init(void);
+static int patch_cc(uint32_t cc) { return cc == 5u || cc == 10u || (cc >= 70u && cc <= 84u); }
+
 static void midi_in(uint32_t st, uint32_t d1, uint32_t d2)
 {
     uint32_t type = st & 0xF0u;
-    if (type == 0x90u && d2) note_on(d1, d2);
-    else if (type == 0x80u || type == 0x90u) note_off(d1);
-    else if (type == 0xE0u) bend14 = (int32_t)(d1 | d2 << 7) - 8192;
-    else if (type == 0xC0u) { load_slot(d1); dirty = BANDS_ALL; }
+    if (type == 0x90u && d2) { tk_in(TK_ON, d1, d2); note_on(d1, d2); }
+    else if (type == 0x80u || type == 0x90u) { tk_in(TK_OFF, d1, 0); note_off(d1); }
+    else if (type == 0xE0u) { tk_in(TK_BEND, d1, d2); bend14 = (int32_t)(d1 | d2 << 7) - 8192; }
+    else if (type == 0xC0u) { if (slot_used(d1)) tk_in(TK_SLOT, d1, 0); load_slot(d1); dirty = BANDS_ALL; }
     else if (type == 0xB0u) {
         if (d1 == 101u) rpn = (rpn & 0x7Fu) | d2 << 7;
         else if (d1 == 100u) rpn = (rpn & ~0x7Fu) | d2;
         else if (d1 == 6u) { if (rpn == 0u) { bend_range = d2 > 24u ? 24u : d2; dirty = BANDS_ALL; } }
-        else if (d1 == 1u) mod8 = (d2 * 8u + 63u) / 127u;
+        else if (d1 == 1u) { tk_in(TK_CC, 1, d2); mod8 = (d2 * 8u + 63u) / 127u; }
         else if (d1 == 7u) { set_master(d2 >> 4); dirty = BANDS_ALL; }
-        else if (d1 == 64u) set_sustain(d2 >= 64u);
+        else if (d1 == 64u) { tk_in(TK_CC, 64, d2); set_sustain(d2 >= 64u); }
         else if (d1 == 120u || d1 == 123u) all_off();
-        else cc_patch(d1, d2);
+        else { if (patch_cc(d1)) tk_in(TK_CC, d1, d2); cc_patch(d1, d2); }
     }
 }
 
@@ -909,6 +923,7 @@ static int page_cc(uint32_t cc, uint32_t v)     /* 1: a channel 16 CC that was t
     case 0x4C:                                  /* host tests only: as a reboot, the library from the store alone */
         memset(lib, 0xAA, sizeof lib);
         store_load();
+        tk_init();                              /* (and the take in RAM is gone) */
         out16(0x4C, 0);
         return 1;
 #endif
@@ -928,10 +943,10 @@ static void page_tell(void)                     /* the patch playing changed on 
 
 /* ---- the pages: a button each (again: its second page), four knobs each */
 enum { PG_CH1, PG_SWEEP, PG_CH2, PG_TUNE, PG_WAVE, PG_DRAW, PG_NOISE, PG_NOISE2, PG_MOD, PG_ARP, PG_PATCH, PG_GLO,
-       PG_GLO2, NPAGE };
+       PG_GLO2, PG_TAKE, NPAGE };
 static const char *const PAGE_NAME[NPAGE] = {"PULSE 1", "SWEEP", "PULSE 2", "TUNE", "WAVE", "WAVE DRAW", "NOISE",
-                                             "NOISE 2", "MOD", "ARP", "PATCH", "GLOBAL", "MASTER"};
-static const int8_t PAGE_CH[NPAGE] = {0, 0, 1, -2, 2, 2, 3, 3, -1, -1, -1, -1, -1};   /* -2: the TUNE channel */
+                                             "NOISE 2", "MOD", "ARP", "PATCH", "GLOBAL", "MASTER", "TAKE"};
+static const int8_t PAGE_CH[NPAGE] = {0, 0, 1, -2, 2, 2, 3, 3, -1, -1, -1, -1, -1, -1};   /* -2: the TUNE channel */
 typedef struct { const char *name; int16_t lo, hi, step; } knob_t;
 static const knob_t KNOB[NPAGE][4] = {
     {{"DUTY", 0, 3, 1}, {"VOLUME", 0, 15, 1}, {"ENV", -7, 7, 1}, {"PAN", 0, 3, 1}},
@@ -946,8 +961,11 @@ static const knob_t KNOB[NPAGE][4] = {
     {{"SPEED", 1, 15, 1}, {"NOTE 2", -48, 48, 1}, {"NOTE 3", -48, 48, 1}, {"NOTE 4", -48, 48, 1}},
     {{"NOTE 1", -48, 48, 1}, {"VELOCITY", 0, 1, 1}, {"LEGATO", 0, 1, 1}, {"TYPE", 0, 7, 1}},
     {{"MODE", 0, NMODE - 1, 1}, {"VOICES", 1, NV_MAX, 1}, {"GRIT", 0, 1, 1}, {"BEND", 0, 24, 1}},
-    {{"MASTER", 0, 7, 1}, {"", 0, 0, 0}, {"", 0, 0, 0}, {"", 0, 0, 0}},
+    {{"MASTER", 0, 7, 1}, {"LOCAL", 0, 1, 1}, {"", 0, 0, 0}, {"", 0, 0, 0}},
+    {{"SLOT", 1, 8, 1}, {"MODE", 0, 1, 1}, {"", 0, 0, 0}, {"", 0, 0, 0}},
 };
+static int32_t tk_knob_get(uint32_t k);
+static void tk_knob_set(uint32_t k, int32_t v);
 static const char *const CATEGORY[8] = {"LEAD", "BASS", "PAD", "PLUCK", "CHORD", "FX", "DRUM", "KEYS"};
 static uint32_t page, tune_ch, draw_pos;
 
@@ -1010,6 +1028,8 @@ static int32_t knob_get(uint32_t pg, uint32_t k)
     case PG_GLO * 4 + 2: return (int32_t)grit;
     case PG_GLO * 4 + 3: return (int32_t)bend_range;
     case PG_GLO2 * 4 + 0: return (int32_t)master;
+    case PG_GLO2 * 4 + 1: return !local_off;
+    case PG_TAKE * 4 + 0: case PG_TAKE * 4 + 1: return tk_knob_get(k);
     }
     return 0;
 }
@@ -1072,10 +1092,56 @@ static void knob_set(uint32_t pg, uint32_t k, int32_t v)   /* to the patch (hear
     case PG_GLO * 4 + 2: grit = (uint32_t)v; return;
     case PG_GLO * 4 + 3: bend_range = (uint32_t)v; return;
     case PG_GLO2 * 4 + 0: set_master((uint32_t)v); return;
+    case PG_GLO2 * 4 + 1: local_off = v ? 0u : 1u; return;
+    case PG_TAKE * 4 + 0: case PG_TAKE * 4 + 1: tk_knob_set(k, v); return;
     default: return;
     }
     edited = 1;
     set_patch_live();
+}
+
+/* ---- MIDI out, so the FM-1 can play the web synth: the keys as notes, and the knobs that have a CC in the README's
+ * map as that CC (channel 1), each value so the receiver's scaling gives the knob's value back. The rest of an edit
+ * reaches the page as CC 3C (page_tell), and the page reads the patch (5D). Paced from the main loop */
+static uint8_t cc_due[128];                     /* 0x80 | value: waiting to go out */
+static uint32_t cc_pending, cc_last_ms;
+static int cc_for_knob(uint32_t pg, uint32_t k, int32_t v, uint32_t *val)   /* the CC, or -1 */
+{
+    uint32_t a = (uint32_t)(v < 0 ? -v : v);
+    switch (pg * 4u + k) {
+    case PG_CH1 * 4 + 0: *val = a * 32u; return 70;
+    case PG_CH2 * 4 + 0: *val = a * 32u; return 71;
+    case PG_SWEEP * 4 + 3: *val = a * 16u; return 72;
+    case PG_SWEEP * 4 + 1: *val = a * 16u; return 75;   /* (the size; the direction comes with the patch read) */
+    case PG_SWEEP * 4 + 0: *val = a * 16u; return 76;
+    case PG_MOD * 4 + 0: *val = a * 8u; return 77;
+    case PG_MOD * 4 + 1: *val = a * 8u; return 78;
+    case PG_MOD * 4 + 3: if (a > 63u) return -1; *val = a * 2u; return 5;
+    case PG_ARP * 4 + 0: *val = (a - 1u) * 8u; return 79;
+    case PG_WAVE * 4 + 0: *val = a * 32u; return 81;
+    case PG_NOISE * 4 + 2: *val = a * 8u; return 82;
+    case PG_NOISE2 * 4 + 0: *val = a ? 127u : 0u; return 83;
+    case PG_GLO2 * 4 + 0: *val = a * 16u; return 7;
+    }
+    return -1;
+}
+static void cc_out_knob(uint32_t pg, uint32_t k, int32_t v)
+{
+    uint32_t val;
+    int cc = cc_for_knob(pg, k, v, &val);
+    if (cc < 0) return;
+    cc_due[cc] = (uint8_t)(0x80u | (val > 127u ? 127u : val));
+    cc_pending = 1;
+}
+static void cc_out_poll(void)                   /* one waiting CC every 2 ms at most */
+{
+    uint32_t c;
+    if (!cc_pending || fm1_ms - cc_last_ms < 2u) return;
+    for (c = 0; c < 128u && !(cc_due[c] & 0x80u); c++) ;
+    if (c == 128u) { cc_pending = 0; return; }
+    midi_send(0xB0u, c, cc_due[c] & 0x7Fu);
+    cc_due[c] = 0;
+    cc_last_ms = fm1_ms;
 }
 
 /* ---- the screen: five bands, each drawn whole into the canvas and sent, one a loop, so MIDI never waits for a
@@ -1094,6 +1160,8 @@ static int32_t ui_oct;
 static uint32_t load_us;
 static const char *msg;                         /* a word for a moment in the header (SAVED) */
 static uint32_t msg_until;
+
+#include "gb1_take.c"
 
 static char *put_str(char *d, const char *s) { while (*s) *d++ = *s++; *d = 0; return d; }
 static char *put_int(char *d, int32_t v, int plus)
@@ -1143,7 +1211,8 @@ static void knob_text(uint32_t pg, uint32_t k, int32_t v, char *s)
     case PG_NOISE2 * 4 + 1: case PG_PATCH * 4 + 1: case PG_PATCH * 4 + 2: put_str(s, v ? "ON" : "OFF"); return;
     case PG_PATCH * 4 + 3: put_str(s, CATEGORY[v & 7]); return;
     case PG_GLO * 4 + 0: put_str(s, v ? "POLY" : "AUTH"); return;
-    case PG_GLO * 4 + 2: put_str(s, v ? "ON" : "OFF"); return;
+    case PG_GLO * 4 + 2: case PG_GLO2 * 4 + 1: put_str(s, v ? "ON" : "OFF"); return;
+    case PG_TAKE * 4 + 1: put_str(s, v ? "ONCE" : "LOOP"); return;
     }
     put_int(s, v, 0);
 }
@@ -1355,7 +1424,46 @@ static void draw_glo(void)
     cv_text(12, 90, &FONT_S, s, G_DIM);
     p = put_str(s, "NR50 MASTER "); put_int(p, (int32_t)master, 0);
     cv_text(12, 110, &FONT_S, s, G_DIM);
-    cv_text(12, 130, &FONT_S, "GB-1 " APP_VER, G_DIM);
+    cv_text(12, 130, &FONT_S, local_off ? "LOCAL OFF: MIDI OUT ONLY" : "LOCAL ON: SOUND AND MIDI OUT", local_off ? G_WARN : G_DIM);
+    text_r(234, 110, "GB-1 " APP_VER, G_DIM);
+}
+
+static char *put_secs(char *d, uint32_t ms)     /* 12.3 */
+{
+    d = put_int(d, (int32_t)(ms / 1000u), 0);
+    *d++ = '.';
+    *d++ = (char)('0' + ms % 1000u / 100u);
+    *d = 0;
+    return d;
+}
+
+static void draw_take(void)                     /* the take recorder: state, time, events, the slots */
+{
+    static const char *const ST[5] = {"STOPPED", "ARMED", "REC", "PLAY", "OVERDUB"};
+    char s[32], *p;
+    uint32_t i, pos = 0;
+    uint16_t c = tk.state == TS_PLAY ? G_LITE : tk.state == TS_STOP ? G_MID : G_WARN;
+    cv_text(12, 28, &FONT_L, ST[tk.state], c);
+    if (tk.state == TS_REC) pos = fm1_ms - tk.t0;
+    else if (tk.state == TS_PLAY || tk.state == TS_DUB) pos = fm1_ms - tk.pass;
+    p = put_secs(s, pos);
+    if (tk.state != TS_REC) { p = put_str(p, " / "); p = put_secs(p, tk.len); }
+    put_str(p, " S");
+    cv_text(12, 66, &FONT_S, tk.n || tk.state == TS_REC ? s : "NO TAKE: REC, THEN PLAY", G_PALE);
+    p = put_int(s, (int32_t)tk.n, 0);
+    p = put_str(p, " EVENTS");
+    if (tk.top) { p = put_str(p, " +"); p = put_int(p, (int32_t)tk.top, 0); put_str(p, " DUB"); }
+    cv_text(12, 88, &FONT_S, s, G_DIM);
+    p = put_str(s, tk.once ? "ONCE" : "LOOP");
+    if (tk.n + 2u >= TAKE_MAX) put_str(p, "   FULL");
+    cv_text(12, 106, &FONT_S, s, tk.n + 2u >= TAKE_MAX ? G_WARN : G_MID);
+    for (i = 0; i < TAKE_SLOTS; i++) {          /* the slots: filled = a take kept there; framed = K1's */
+        int32_t x = 10 + 28 * (int32_t)i, y = 126;
+        char n[2] = {(char)('1' + i), 0};
+        if (i == tk.slot) cv_rect(x - 2, y - 2, 26, 22, G_PALE);
+        cv_rect(x, y, 22, 18, tk.used >> i & 1u ? G_MID : G_BOX);
+        text_c(x, 22, y + 1, n, tk.used >> i & 1u ? G_BG : G_DIM);
+    }
 }
 
 static const int8_t ARC[46][2] = {
@@ -1396,7 +1504,10 @@ static void draw_foot(void)
         int32_t hgt = (int32_t)(m >> (8u * k) & 15u);
         cv_rect(170 + 6 * (int32_t)k, 234 - hgt, 4, hgt, G_LITE);
     }
-    text_r(234, 220, grit ? "GRIT" : "CLN", G_DIM);
+    if (tk.state != TS_STOP) {                  /* the recorder, on every page */
+        static const char *const TS_FOOT[5] = {"", "ARM", "REC", "PLAY", "DUB"};
+        text_r(234, 220, TS_FOOT[tk.state], tk.state == TS_PLAY ? G_LITE : G_WARN);
+    } else text_r(234, 220, grit ? "GRIT" : "CLN", G_DIM);
 }
 
 static void draw_scene(void)                    /* everything; the canvas keeps only its band */
@@ -1413,6 +1524,7 @@ static void draw_scene(void)                    /* everything; the canvas keeps 
     case PG_MOD: draw_mod(); break;
     case PG_ARP: draw_arp(); break;
     case PG_PATCH: draw_patch(); break;
+    case PG_TAKE: draw_take(); break;
     default: draw_glo(); break;
     }
     draw_knobs();
@@ -1437,7 +1549,8 @@ static void app_main(void)
 {
     static const uint8_t PAGE_BTN[][3] = {      /* a button, its page, its second page (again) */
         {BTN_HOME, PG_CH1, PG_SWEEP}, {BTN_ENV, PG_CH2, PG_TUNE}, {BTN_EDIT, PG_WAVE, PG_DRAW},
-        {BTN_FX, PG_NOISE, PG_NOISE2}, {BTN_LFO, PG_MOD, PG_MOD}, {BTN_ARP, PG_ARP, PG_PATCH}, {BTN_GLO, PG_GLO, PG_GLO2}};
+        {BTN_FX, PG_NOISE, PG_NOISE2}, {BTN_LFO, PG_MOD, PG_MOD}, {BTN_ARP, PG_ARP, PG_PATCH}, {BTN_GLO, PG_GLO, PG_GLO2},
+        {BTN_SEQ, PG_TAKE, PG_TAKE}};
     uint32_t prev = 0, k, t_load = 0, t_tell = 0, t_last, frame_acc = 0, shown_v = 0, shown_m = 0;
     int32_t oct = 0;
     uint8_t held_key[27] = {0};
@@ -1445,6 +1558,7 @@ static void app_main(void)
     gb_clock_init(&clk, FS);
     store_load();
     settings_init();
+    tk_init();
     cur_bytes(told);
     told_slot = cur_slot;
     msg = "GB-1 " APP_VER;                      /* (the version, a moment at power-on) */
@@ -1457,6 +1571,7 @@ static void app_main(void)
         uint8_t st, d1, d2;
         int32_t w;
         platform_poll();
+        tk_run();                               /* (first: so what a key adds to an overdub is not played back now) */
 
         base = (uint32_t)(53 + 12 * oct);       /* key 0 = F3 */
         keys = fm1_in.notes;
@@ -1464,8 +1579,13 @@ static void app_main(void)
         up = prev & ~keys;
         prev = keys;
         for (k = 0; k < 27u; k++) {
-            if (up >> k & 1u) note_off(held_key[k]);
-            if (down >> k & 1u) { held_key[k] = (uint8_t)(base + k); note_on(held_key[k], 127); }
+            if (up >> k & 1u) { midi_send(0x80u, held_key[k], 0); tk_in(TK_OFF, held_key[k], 0); note_off(held_key[k]); }
+            if (down >> k & 1u) {
+                held_key[k] = (uint8_t)(base + k);
+                midi_send(0x90u, held_key[k], 127);
+                tk_in(TK_ON, held_key[k], 127);
+                note_on(held_key[k], 127);
+            }
             fm1_led_key(KEY_LED(k), keys >> k & 1u);
         }
 
@@ -1474,14 +1594,20 @@ static void app_main(void)
         if (b & (1u << BTN_OCT_UP) && oct < 3) oct++;
         for (k = 0; k < sizeof PAGE_BTN / sizeof PAGE_BTN[0]; k++)
             if (b & (1u << PAGE_BTN[k][0])) page = page == PAGE_BTN[k][1] ? PAGE_BTN[k][2] : PAGE_BTN[k][1];
+        if (b & (1u << BTN_SEL) && page == PG_TAKE)        /* the TAKE page: SEL loads K1's slot */
+            tk_say(tk_load(tk.slot) ? "NO TAKE THERE" : "TAKE LOADED");
         if (b & (1u << BTN_SEL) && PAGE_CH[page] != -1) {   /* the page's channel on or off */
             uint32_t c = page_ch();
             cur.ch[c].on = !cur.ch[c].on;
             edited = 1;
             set_patch_live();
         }
-        if (b & (1u << BTN_PLAY)) all_off();
-        if (b & (1u << BTN_SAVE)) {             /* the patch as the knobs left it, over its slot, and the settings */
+        if (b & (1u << BTN_REC)) tk_rec_button();
+        if (b & (1u << BTN_PLAY)) tk_play_button();
+        if (b & (1u << BTN_SAVE) && page == PG_TAKE) {   /* the take, to K1's slot */
+            uint32_t r = tk_save(tk.slot);
+            tk_say(!r ? "TAKE SAVED" : r == 6u ? "NO TAKE TO SAVE" : r == 7u ? "TAKE TOO LONG" : "SAVE FAILED");
+        } else if (b & (1u << BTN_SAVE)) {      /* the patch as the knobs left it, over its slot, and the settings */
             pack(&cur, lib[cur_slot]);
             msg = store_save() || settings_keep() ? "SAVE FAILED" : "SAVED";
             msg_until = fm1_ms + 1500u;
@@ -1493,7 +1619,7 @@ static void app_main(void)
         w = fm1_enc_take(ENC_PRESETS);
         if (w) {
             int32_t s = slot_step(cur_slot, w);
-            if (s >= 0) load_slot((uint32_t)s);
+            if (s >= 0) { tk_in(TK_SLOT, (uint32_t)s, 0); load_slot((uint32_t)s); }
             dirty = BANDS_ALL;
         }
         w = fm1_enc_take(ENC_SELECT);           /* the pages in a row */
@@ -1501,11 +1627,13 @@ static void app_main(void)
         w = fm1_enc_take(ENC_ALGORITHM);
         if (w) {
             int32_t d = w > 0 ? 1 : -1;
-            if (page == PG_TUNE) tune_ch = (uint32_t)((int32_t)tune_ch + w % 4 + 4) & 3u;
+            if (page == PG_TAKE) tk_undo();
+            else if (page == PG_TUNE) tune_ch = (uint32_t)((int32_t)tune_ch + w % 4 + 4) & 3u;
             else if (page == PG_DRAW) draw_pos = (uint32_t)((int32_t)draw_pos + w % 32 + 32) & 31u;
             else if (page == PG_WAVE) {
                 int32_t s = shape_of();
                 s = s < 0 ? 0 : (s + d + (int32_t)NSHAPES) % (int32_t)NSHAPES;
+                tk_in_knob(PG_WAVE, 1, s);
                 knob_set(PG_WAVE, 1, s);
             } else if (page == PG_ARP) {        /* off, then 1 to 4 notes */
                 int32_t a = cur.arp_on ? cur.arp_n : 0;
@@ -1523,7 +1651,9 @@ static void app_main(void)
             v = knob_get(page, k);
             nv2 = clampi(v + t * kn->step, kn->lo, kn->hi);
             if (nv2 == v) continue;
+            if (page != PG_TAKE) tk_in_knob(page, k, nv2);
             knob_set(page, k, nv2);
+            cc_out_knob(page, k, nv2);
             dirty = BANDS_ALL;
         }
 
@@ -1547,6 +1677,10 @@ static void app_main(void)
         fm1_led_key(BTN_ARP, page == PG_ARP || page == PG_PATCH);
         fm1_led_key(BTN_GLO, page == PG_GLO || page == PG_GLO2);
         fm1_led_key(BTN_SAVE, edited);
+        fm1_led_key(BTN_SEQ, page == PG_TAKE);
+        fm1_led_key(BTN_REC, tk.state == TS_REC || tk.state == TS_DUB || (tk.state == TS_ARMED && (fm1_ms >> 8 & 1u)));
+        fm1_led_key(BTN_PLAY, tk.state == TS_PLAY || tk.state == TS_DUB);
+        cc_out_poll();
         for (m = 0, k = 0; k < nv; k++) m |= (uint32_t)vo[k].gate << k | (uint32_t)!vo[k].idle << (k + 8u);
         if (m != shown_v) { shown_v = m; dirty |= BAND_FOOT; }
         if (fm1_ms - t_tell >= 200u) { t_tell = fm1_ms; page_tell(); }
@@ -1558,8 +1692,9 @@ static void app_main(void)
                 load_us = load_ticks / FM1_TICKS_PER_US;
                 load_ticks = 0;
                 if (page == PG_GLO) dirty |= 0x06u;
-                if (msg && (int32_t)(msg_until - fm1_ms) <= 0) dirty |= 1u;
             }
+            if (page == PG_TAKE && tk.state != TS_STOP) dirty |= 0x02u;   /* (the time, ten times a second) */
+            if (msg && (int32_t)(msg_until - fm1_ms) <= 0) dirty |= 1u;
         }
         draw_band();
     }

@@ -40,12 +40,13 @@ button, select, input { font: inherit; color: inherit; }
   box-shadow: inset -4px -6px 0 var(--body-lo), 0 10px 30px rgba(0, 0, 0, 0.25);
 }
 
-.brand { display: flex; align-items: baseline; gap: 12px; margin-bottom: 10px; }
+.brand { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-bottom: 10px; }
 .brand h1 {
   margin: 0; font-size: 34px; letter-spacing: 2px; color: var(--navy);
   font-style: italic; font-weight: 800;
 }
 .brand .tag { margin: 0; color: var(--ink-soft); font-size: 13px; }
+.brand .install-link { margin-left: auto; color: var(--navy); text-underline-offset: 2px; }
 
 /* ---------------------------------------------------------------- display */
 .bezel {
@@ -212,3 +213,15 @@ footer a { color: inherit; text-decoration: underline; text-underline-offset: 2p
   .fields { grid-template-columns: 1fr 1fr; gap: 8px 10px; }
   .field.wide { grid-column: 1 / -1; }
 }
+
+/* ---------------------------------------------------------------- recorder, FM-1 */
+[hidden] { display: none !important; }
+.recorder h2 { margin-bottom: 4px; }
+.rec-status { margin: 8px 0 0; font-weight: 700; color: var(--navy); }
+.rec-status.rec { color: var(--ab); }
+.rec-btn.on { box-shadow: 0 0 0 3px var(--lcd2), 0 3px 0 var(--ab-lo); }
+#playBtn.on { background: var(--lcd1); }
+.fm1-box { margin-top: 10px; padding: 8px 10px; border-left: 4px solid var(--lcd1); background: rgba(255, 255, 255, .22); border-radius: 6px; }
+.fm1-box p { margin: 2px 0; }
+.fm1-status { color: var(--lcd0); }
+#fm1Slot { width: 64px; background: var(--body-hi); border: 2px solid var(--body-lo); border-radius: 8px; padding: 6px; min-height: 40px; }

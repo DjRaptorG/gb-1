@@ -148,5 +148,23 @@ console.log('patches and driver');
   }
 }
 
+{
+  // voice wake settles the output capacitor to the patch's routing: no thump on the first note after a patch change
+  // (the firmware's voice_start does the same). A silent patch (CH1 at volume 0, left only) must stay silent.
+  for (const mode of ['authentic', 'poly']) {
+    const s = new GBSynth(22050, { mode });
+    const p = JSON.parse(JSON.stringify(FACTORY[0]));
+    for (const k of ['ch1', 'ch2', 'ch3', 'ch4']) p[k].on = 0;
+    Object.assign(p.ch1, { on: 1, vol: 0, envUp: 0, envPeriod: 0, pan: 2, delay: 0, length: 0 });
+    p.arp.on = 0; p.vib.depth = 0; p.velSens = 0;
+    const L = new Float32Array(512), R = new Float32Array(512);
+    s.render(L, R, 512);
+    s.setPatch(p); s.noteOn(60, 100);
+    let peak = 0;
+    for (let b = 0; b < 8; b++) { L.fill(0); R.fill(0); s.render(L, R, 512); for (let i = 0; i < 512; i++) peak = Math.max(peak, Math.abs(L[i]), Math.abs(R[i])); }
+    check(`${mode}: first note after a patch change does not thump (peak ${peak.toExponential(1)})`, peak < 1e-3);
+  }
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

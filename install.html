@@ -1,0 +1,208 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-only
+     Copyright (C) 2026 Amy (DjRaptorG) and Rai
+     GB-1's web installer. The FM-1 update protocol is js/vendor/fm1ota.js (Felucca, by way of CRT-4). -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Install GB-1</title>
+  <meta name="description" content="Install GB-1, a Game Boy (DMG) sound-chip synth firmware, on an M-VAVE FM-1 from Chrome or Edge over USB.">
+  <link rel="stylesheet" href="css/style.css">
+  <link rel="stylesheet" href="css/install.css">
+</head>
+<body>
+  <main class="gb" id="app">
+    <header class="brand">
+      <h1>GB-1</h1>
+      <p class="tag">firmware installer for the M-VAVE FM-1</p>
+      <nav class="topnav"><a href="./">Synth</a> <a href="install.html" aria-current="page">Install</a></nav>
+    </header>
+
+    <section class="bezel" aria-label="Installer status">
+      <div class="bezel-top"><span class="led" id="led"></span><span>DOT MATRIX WITH STEREO SOUND</span></div>
+      <div class="lcd" aria-live="polite">
+        <div class="lcd-row"><span>DEVICE</span><span id="lcdDevice" class="lcd-val">NOT CONNECTED</span></div>
+        <div class="lcd-row"><span>FIRMWARE</span><span id="lcdPkg" class="lcd-val">LOADING</span></div>
+        <div class="bar" aria-hidden="true"><i id="barFill"></i></div>
+        <div class="lcd-row small"><span id="lcdStatus">READY</span><span id="lcdPct"></span></div>
+      </div>
+    </section>
+
+    <section class="panel warn" id="browserWarn" hidden>
+      <h2>THIS BROWSER CANNOT INSTALL</h2>
+      <p id="browserWarnText">The installer needs WebMIDI with SysEx, which only Chrome and Edge on a computer have.
+        Firefox and Safari do not. Open this page in Chrome or Edge, or use the command line installer below.</p>
+    </section>
+
+    <section class="panel">
+      <h2>BEFORE YOU START</h2>
+      <ul class="tight">
+        <li><strong>Keep USB and power connected until the page says "restart verified".</strong> The FM-1 restarts
+          twice during an install and its USB port disappears and comes back each time. That is normal.</li>
+        <li>Connect the FM-1 straight to the computer with a USB <em>data</em> cable. Close every other app or tab that
+          uses MIDI (DAWs, the GB-1 synth page, other editors): only one program can talk to the FM-1 at a time.</li>
+        <li>The first time you press Connect, Chrome or Edge asks to <strong>"control and reprogram your MIDI
+          devices"</strong>. Choose Allow. The browser remembers it for this site. If you chose Block, click the icon
+          left of the address, set MIDI devices to Allow and reload.</li>
+        <li>Installing custom firmware is at your own risk. GB-1 comes with no warranty (GPL-3.0 sections 15 and 16).</li>
+      </ul>
+    </section>
+
+    <section class="panel step" id="stepConnect" data-state="current">
+      <h2><span class="num">1</span> CONNECT</h2>
+      <p class="hint big">Reads the identity your FM-1 reports over USB before anything is written.</p>
+      <div class="row wrap">
+        <button class="pill ab" id="connectBtn">CONNECT FM-1</button>
+        <span class="hint" id="connectMsg"></span>
+      </div>
+      <dl class="facts" id="devFacts" hidden>
+        <dt>Identity</dt><dd id="fIdentity"></dd>
+        <dt>Firmware</dt><dd id="fFirmware"></dd>
+        <dt>USB port</dt><dd id="fPort"></dd>
+        <dt>Flash chip</dt><dd id="fFlash">Not readable over USB-MIDI. The update protocol reports only the identity
+          above, so this page cannot show the flash chip's JEDEC ID.</dd>
+      </dl>
+      <p class="note" id="devNote" hidden></p>
+      <label class="check" id="confirmWrap" hidden><input type="checkbox" id="confirmFm1"> This is an M-VAVE FM-1.</label>
+      <details class="help" id="connectHelp">
+        <summary>FM-1 not showing up?</summary>
+        <ul class="tight">
+          <li><strong>No MIDI ports:</strong> the browser sees no MIDI device at all. Check the cable is a data cable,
+            plug straight into the computer (no hub), switch the FM-1 on, then Connect again.</li>
+          <li><strong>Can't pair:</strong> MIDI ports exist but none could be opened as the FM-1. Another app or tab is
+            using it, or the port has an unexpected name. Close other MIDI software and try again.</li>
+          <li><strong>No model reply:</strong> the FM-1's port opened but it did not answer the identity query.
+            Switch it off and on, replug USB and try again. Firmware without a USB updater cannot be installed
+            from here; use the USB rescue (below) or a hardware flasher.</li>
+        </ul>
+      </details>
+    </section>
+
+    <section class="panel step" id="stepFirmware">
+      <h2><span class="num">2</span> FIRMWARE</h2>
+      <p class="hint big">Downloaded from this site and checked against the SHA-256 built into this page. No file to pick.</p>
+      <dl class="facts">
+        <dt>Package</dt><dd id="pkName">GB-1 0.2, identity FM-1_935</dd>
+        <dt>SHA-256</dt><dd class="hash" id="pkSha"></dd>
+        <dt>Check</dt><dd id="pkState">Downloading...</dd>
+      </dl>
+    </section>
+
+    <section class="panel step" id="stepInstall">
+      <h2><span class="num">3</span> INSTALL</h2>
+      <div class="backup">
+        <p><strong>Backup.</strong> This page cannot read the FM-1's flash: the USB-MIDI update protocol only writes.
+          To keep a full copy of what is on your FM-1 now, read the whole flash chip with a hardware SPI flash
+          programmer (for example M-Flasher) before you go on. Patches and projects of the firmware you have now
+          may be lost; export them with that firmware's own editor first. GB-1 keeps its own saved patches in a flash
+          area outside the firmware, so an update to a newer GB-1 should leave them (not yet confirmed on hardware).</p>
+        <label class="check"><input type="checkbox" id="backupOk"> I have a backup, or I accept losing what is on the FM-1 now.</label>
+      </div>
+      <div class="row wrap">
+        <button class="pill ab" id="installBtn" disabled>INSTALL GB-1</button>
+        <span class="hint" id="installWhy">Connect first.</span>
+      </div>
+
+      <div class="force" id="forceBox" hidden>
+        <h3>FORCE FLASH</h3>
+        <p id="forceText">This unit reports an identity the normal install does not accept.</p>
+        <p>Force flash skips that check and writes GB-1 anyway. Use it only if you are sure the unit is an M-VAVE
+          FM-1 and you have a hardware backup of its flash. If the unit is something else, or its update loader
+          expects a different image layout, it may not start afterwards and you will need the USB rescue or a
+          hardware flasher to recover it.</p>
+        <label class="check"><input type="checkbox" id="forceOk"> I understand. Write GB-1 to this unit anyway.</label>
+        <div class="row"><button class="pill" id="forceBtn" disabled>FORCE FLASH GB-1</button></div>
+      </div>
+    </section>
+
+    <section class="panel" id="progressPanel">
+      <h2>PROGRESS</h2>
+      <p class="status" id="status">Nothing running.</p>
+      <pre class="log" id="log" tabindex="0" aria-label="Install log"></pre>
+      <div class="row wrap">
+        <button class="pill" id="saveLog">SAVE LOG</button>
+        <button class="pill" id="retryBtn" hidden>RETRY / RESUME</button>
+      </div>
+      <details class="help" id="resumeHelp">
+        <summary>If an install is interrupted</summary>
+        <ol class="tight">
+          <li>Do not switch the FM-1 off if you can avoid it. Replug the USB cable, press Connect, then Install again.
+            An FM-1 stopped in the middle of an update stays in update mode (it shows up as
+            <code>ota-FM-1_900</code>) and the page finishes the write.</li>
+          <li>If the FM-1 no longer starts at all, hold <strong>OCT-</strong> while switching it on. That is GB-1's USB
+            rescue: the screen says "GB-1 USB RESCUE", there is no sound, and the FM-1 answers as
+            <code>FM-1_000</code>. Connect, then Install, writes GB-1 again.</li>
+          <li>Still stuck: save the log and use the command line installer below, or restore with a hardware flasher
+            and your backup.</li>
+        </ol>
+      </details>
+    </section>
+
+    <section class="panel" id="restorePanel">
+      <h2>RESTORE STOCK M-VAVE V15</h2>
+      <p>Writes M-VAVE's own FM-1 firmware V15 (<code>FM-1_015</code>) back, over the same USB cable, from GB-1 or any
+        firmware that has the standard FM-1 updater. The file is M-VAVE's recovery image, published by M-VAVE under
+        the Apache License 2.0 in <a href="https://github.com/m-vave/fm1_open">m-vave/fm1_open</a>; this site
+        hosts an unmodified copy (<a href="firmware/stock/README.md">provenance</a>) and checks its SHA-256
+        before anything is sent. GB-1's saved patches may be lost. Restoring from GB-1 uses the same path other
+        Felucca firmwares use, but has not yet been tried from GB-1 on hardware.</p>
+      <dl class="facts">
+        <dt>SHA-256</dt><dd class="hash" id="stSha"></dd>
+      </dl>
+      <div class="row wrap">
+        <button class="pill" id="restoreBtn" disabled>RESTORE M-VAVE FIRMWARE</button>
+        <span class="hint" id="restoreWhy">Connect first, and tick the backup box above.</span>
+      </div>
+      <p class="hint">M-VAVE's own tools: the <a href="https://open.m-vave.com/fm1-workbench">FM1 workbench</a>
+        (update, restore V15, back up projects) and <a href="https://www.m-vave.com/download">M-UPGRADE</a>
+        (Downloads, PC Software).</p>
+    </section>
+
+    <section class="panel" id="cli">
+      <h2>COMMAND LINE INSTALL</h2>
+      <p>The same update, from a terminal, with the FM-1 plugged in over USB and Python 3. The commands run from the
+        GB-1 project folder:</p>
+      <ol class="tight">
+        <li>Get the project: <strong>Code &gt; Download ZIP</strong> on
+          <a href="https://github.com/DjRaptorG/gb-1">GitHub</a> and unzip it, or
+          <code>git clone https://github.com/DjRaptorG/gb-1.git</code>.</li>
+        <li>The package is in the project as <code>firmware/releases/gb1-0.2.fwsc</code>, and attached to the
+          <a href="https://github.com/DjRaptorG/gb-1/releases/latest">latest release</a>.</li>
+      </ol>
+      <p>Close anything else that talks to the FM-1 over MIDI first, including this page and any DAW. On Windows only
+        one program at a time can use it.</p>
+      <p><strong>Windows.</strong> Install Python from <a href="https://www.python.org/downloads/">python.org</a>,
+        ticking "Add python.exe to PATH". Open Command Prompt in the project folder and run:</p>
+      <pre class="code">py -m pip install mido python-rtmidi
+py tools\fm1_install.py firmware\releases\gb1-0.2.fwsc</pre>
+      <p><strong>macOS.</strong> Install Python from <a href="https://www.python.org/downloads/">python.org</a>
+        (or <code>brew install python</code>). Open Terminal in the project folder and run:</p>
+      <pre class="code">python3 -m venv ~/.venv/fm1
+~/.venv/fm1/bin/pip install mido python-rtmidi
+~/.venv/fm1/bin/python tools/fm1_install.py firmware/releases/gb1-0.2.fwsc</pre>
+      <p><strong>Linux.</strong> On Debian or Ubuntu:</p>
+      <pre class="code">sudo apt install python3-mido python3-rtmidi
+python3 tools/fm1_install.py firmware/releases/gb1-0.2.fwsc</pre>
+      <p>On other distributions, use the macOS commands.</p>
+      <p>The installer shows the package and the FM-1's identity and asks before it writes anything. The FM-1 then
+        restarts into GB-1 and appears to the computer as <strong>GB-1 FM-1</strong>.
+        <code>tools/fm1_install.py --info</code> shows what the connected FM-1 runs. If an install is cut off, run
+        the same command again and it finishes.</p>
+    </section>
+
+    <footer>
+      <p>GB-1 by <a href="https://github.com/DjRaptorG">Amy (DjRaptorG)</a> for <a href="https://github.com/tsali">Rai</a></p>
+      <p class="hint">The FM-1 update protocol (<code>js/vendor/fm1ota.js</code>, M-UPGRADE compatible, GPL-3.0) is
+        from <a href="https://github.com/hugelton/Felucca">Felucca</a> by Leo Kuroshita (Hügelton Instruments),
+        as kept in <a href="https://github.com/devrvega/CRT-4">CRT-4</a>. The install flow follows
+        <a href="https://chancethemaker.github.io/gamedude-fm1-smk/">GameDude</a>'s page, and the backup gate, force
+        flash and connection checks follow M-VAVE's FM1 workbench.</p>
+      <p class="hint">GPL-3.0, no warranty. <a href="https://github.com/DjRaptorG/gb-1">Source</a>. Not affiliated
+        with Nintendo or M-VAVE. "M-VAVE" and "FM-1" belong to their owners.</p>
+    </footer>
+  </main>
+
+  <script type="module" src="js/install-page.js"></script>
+</body>
+</html>

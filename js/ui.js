@@ -1,6 +1,7 @@
 // GB-1 UI: audio bootstrap, patch browser + editor, keyboards, WebMIDI, library.
-import { normalizePatch, packPatch, WAVE_PRESETS, CATEGORIES, TICK_HZ } from './engine.js';
+import { normalizePatch, packPatch, unpackPatch, WAVE_PRESETS, CATEGORIES, TICK_HZ } from './engine.js';
 import { FACTORY } from './patches.js';
+import { Recorder, EV, ST } from './recorder.js';
 
 const $ = (id) => document.getElementById(id);
 const clone = (o) => JSON.parse(JSON.stringify(o));
@@ -71,11 +72,13 @@ const down = new Map(); // source key -> note
 function noteOn(note, vel = 100, src = 'api') {
   if (note < 0 || note > 127) return;
   if (!ctx) startAudio();
+  recorder.input(nowMs(), EV.ON, note, vel);
   post({ type: 'noteOn', note, vel });
   down.set(src + ':' + note, note);
   setKeyLit(note, true);
 }
 function noteOff(note, src = 'api') {
+  recorder.input(nowMs(), EV.OFF, note, 0);
   post({ type: 'noteOff', note });
   down.delete(src + ':' + note);
   if (![...down.values()].includes(note)) setKeyLit(note, false);
@@ -96,14 +99,21 @@ function selectPatch(bank, i) {
   post({ type: 'patch', patch: state.patch });
   refreshAll();
 }
+function userSelectPatch(bank, i) {           // a patch picked live: in the take too
+  recorder.input(nowMs(), EV.SLOT, bank + i, 0);
+  selectPatch(bank, i);
+}
 function stepPatch(d) {
   const list = bankList();
   let k = list.findIndex((x) => x.bank === state.sel.bank && x.i === state.sel.i);
   k = (k + d + list.length) % list.length;
-  selectPatch(list[k].bank, list[k].i);
+  userSelectPatch(list[k].bank, list[k].i);
 }
-function patchChanged(rerender = false) {
+const toHex = (b) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+const fromHex = (h) => Uint8Array.from(String(h).match(/../g) || [], (x) => parseInt(x, 16));
+function patchChanged(rerender = false, log = true) {
   state.patch = normalizePatch(state.patch);
+  if (log) recorder.input(nowMs(), EV.PATCH, toHex(packPatch(state.patch)), 0);
   state.dirty = true;
   post({ type: 'patch', patch: state.patch });
   refreshHeader();
@@ -427,35 +437,88 @@ let midiAccess = null, rpn = [127, 127], editorRefreshQueued = false;
 function onMidi(e) {
   const [st, d1 = 0, d2 = 0] = e.data;
   const type = st & 0xf0;
+  if (st === 0xbf && DEVICE_CCS.has(d1)) { deviceCC(d1, d2); return; }   // the FM-1 talking to the page
   if (type === 0x90 && d2 > 0) noteOn(d1, d2, 'midi');
   else if (type === 0x80 || (type === 0x90 && d2 === 0)) noteOff(d1, 'midi');
-  else if (type === 0xe0) post({ type: 'bend', value: (((d2 << 7) | d1) - 8192) / 8192 });
-  else if (type === 0xc0) { const list = bankList(); if (list[d1]) selectPatch(list[d1].bank, list[d1].i); }
+  else if (type === 0xe0) { recorder.input(nowMs(), EV.BEND, d1, d2); post({ type: 'bend', value: (((d2 << 7) | d1) - 8192) / 8192 }); }
+  else if (type === 0xc0) { const list = bankList(); if (list[d1]) userSelectPatch(list[d1].bank, list[d1].i); }
   else if (type === 0xb0) {
     if (d1 === 101) rpn[0] = d2; else if (d1 === 100) rpn[1] = d2;
     else if (d1 === 6 && rpn[0] === 0 && rpn[1] === 0) { state.bendRange = Math.min(24, d2); $('bendRange').value = String(state.bendRange); post({ type: 'bendRange', value: state.bendRange }); }
     else if (CC_MAP[d1]) {
-      CC_MAP[d1][1](d2);
-      if (PATCH_CCS.has(d1)) {
-        patchChanged();
-        if (!editorRefreshQueued) { editorRefreshQueued = true; requestAnimationFrame(() => { editorRefreshQueued = false; renderEditor(); }); }
-      }
+      if (PATCH_CCS.has(d1) || d1 === 1 || d1 === 64) recorder.input(nowMs(), EV.CC, d1, d2);
+      applyCC(d1, d2);
     }
   }
 }
+function applyCC(d1, d2) {                      // live and from a take
+  CC_MAP[d1][1](d2);
+  if (PATCH_CCS.has(d1)) { patchChanged(false, false); queueEditor(); }
+}
+function queueEditor() {
+  if (!editorRefreshQueued) { editorRefreshQueued = true; requestAnimationFrame(() => { editorRefreshQueued = false; renderEditor(); }); }
+}
+// The FM-1 as a controller: a port named like an FM-1 is picked as MIDI IN by itself. Its keys and knobs (CCs on
+// channel 1) play and edit this page; on channel 16 it says when its patch changed (3C), and the page reads that patch
+// (5D -> 37 + 64 bytes), so every edit made on the FM-1 shows here. README "Playing the web synth from the FM-1".
+const FM1_RE = /fm-1|gb-1/i;
+const DEVICE_CCS = new Set([0x1b, 0x1c, 0x1d, 0x1e, 0x28, 0x30, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x3c, 0x3d, 0x3e, 0x3f, 0x4c, 0x4d, 0x56, 0x57, 0x6e]);
+let fm1Out = null, autoPicked = false, devRx = null, devAsked = 0;
+function fm1Send(d1, d2) { if (fm1Out) try { fm1Out.send([0xbf, d1, d2 & 0x7f]); } catch (e) { /* unplugged */ } }
+function fm1Msg(t) { $('fm1Msg').textContent = t; }
+function deviceCC(d1, d2) {
+  if (d1 === 0x3c || d1 === 0x28) {           // the FM-1's patch changed: read it (at most every 100 ms)
+    const t = nowMs();
+    if (t - devAsked > 100) { devAsked = t; fm1Send(0x5d, 0); }
+  } else if (d1 === 0x37 || d1 === 0x30) devRx = { slot: d2, bytes: [], lo: 0, sum: 0, live: d1 === 0x37 };
+  else if (devRx && d1 === 0x32) devRx.lo = d2;
+  else if (devRx && d1 === 0x33) devRx.bytes.push(devRx.lo | (d2 << 7));
+  else if (devRx && d1 === 0x34) devRx.sum = d2;
+  else if (devRx && d1 === 0x35) {
+    const r = devRx; devRx = null;
+    const sum = r.bytes.reduce((a, b) => a + b, 0) & 0x3fff;
+    if (r.bytes.length !== 64 || (r.sum | (d2 << 7)) !== sum) { fm1Msg('A patch from the FM-1 arrived damaged; ignored.'); return; }
+    if (r.live) {
+      state.patch = unpackPatch(Uint8Array.from(r.bytes));
+      patchChanged(true, true);                 // (an edit on the FM-1: in a take as a patch event)
+      fm1Msg(`Following the FM-1: ${state.patch.name.trim()} (FM-1 slot ${r.slot + 1}).`);
+    }
+  } else if (d1 === 0x56 || d1 === 0x3e) fm1Msg(`The FM-1 took the patch (slot ${d2 + 1}).`);
+  else if (d1 === 0x57 || d1 === 0x3f) fm1Msg(`The FM-1 refused the patch (slot ${d2 + 1}).`);
+  else if (d1 === 0x4d) fm1Msg(d2 ? `The FM-1 could not keep its library (error ${d2}).` : 'Kept in the FM-1\'s flash.');
+}
+async function fm1SendFrame(begin, slot) {
+  if (!fm1Out) return;
+  const b = [...packPatch(state.patch)], sum = b.reduce((a, x) => a + x, 0) & 0x3fff;
+  fm1Send(begin, slot);
+  for (let i = 0; i < b.length; i++) {
+    fm1Send(0x52, b[i] & 0x7f); fm1Send(0x53, b[i] >> 7);
+    if (i % 16 === 15) await new Promise((r) => setTimeout(r, 5));   // (the FM-1's USB queue holds 64)
+  }
+  fm1Send(0x54, sum & 0x7f); fm1Send(0x55, sum >> 7);
+}
 function bindMidiInputs() {
   if (!midiAccess) return;
-  const sel = $('midiIn'), want = sel.value;
+  const sel = $('midiIn');
+  let want = sel.value;
+  const inputs = [...midiAccess.inputs.values()];
+  const fm1 = inputs.find((i) => FM1_RE.test(i.name || ''));
+  if (fm1 && !autoPicked && (want === '' || want === '*')) { want = fm1.id; autoPicked = true; }
+  if (!fm1) autoPicked = false;
   sel.innerHTML = '<option value="">(off)</option><option value="*">ALL INPUTS</option>';
-  for (const inp of midiAccess.inputs.values()) { const o = document.createElement('option'); o.value = inp.id; o.textContent = inp.name; sel.appendChild(o); }
-  sel.value = want || '*';
-  let n = 0;
-  for (const inp of midiAccess.inputs.values()) {
+  for (const inp of inputs) { const o = document.createElement('option'); o.value = inp.id; o.textContent = inp.name; sel.appendChild(o); }
+  sel.value = inputs.some((i) => i.id === want) || want === '' ? want : '*';
+  let n = 0, viaFm1 = null;
+  for (const inp of inputs) {
     const on = sel.value === '*' || sel.value === inp.id;
     inp.onmidimessage = on ? onMidi : null;
-    if (on) n++;
+    if (on) { n++; if (FM1_RE.test(inp.name || '')) viaFm1 = inp; }
   }
-  $('lcdMidi').textContent = n ? `MIDI ${n} IN` : 'MIDI --';
+  fm1Out = viaFm1 ? [...midiAccess.outputs.values()].find((o) => o.name === viaFm1.name) || null : null;
+  $('fm1Box').hidden = !viaFm1;
+  if (viaFm1) $('fm1Status').textContent = `FM-1 connected (${viaFm1.name})`;
+  $('lcdMidi').textContent = viaFm1 ? 'FM-1' : n ? `MIDI ${n} IN` : 'MIDI --';
+  if (viaFm1) fm1Send(0x5d, 0);                 // (start in step with the FM-1's patch)
 }
 async function initMidi() {
   if (!navigator.requestMIDIAccess) { $('lcdMidi').textContent = 'NO WEBMIDI'; return; }
@@ -465,6 +528,90 @@ async function initMidi() {
     bindMidiInputs();
   } catch (e) { $('lcdMidi').textContent = 'MIDI DENIED'; }
 }
+
+// ------------------------------------------------------------------ recorder (js/recorder.js; README "Recording")
+const nowMs = () => Math.round(performance.now());
+const pbDown = new Set();
+const recorder = new Recorder({
+  noteOn: (n, v) => { if (!ctx) startAudio(); post({ type: 'noteOn', note: n, vel: v }); pbDown.add(n); setKeyLit(n, true); },
+  noteOff: (n) => { post({ type: 'noteOff', note: n }); pbDown.delete(n); if (![...down.values()].includes(n)) setKeyLit(n, false); },
+  apply: (e) => {
+    if (e.type === EV.SLOT) { const b = String(e.a)[0], i = +String(e.a).slice(1); selectPatch(b, i); }
+    else if (e.type === EV.CC && CC_MAP[e.a]) applyCC(e.a, e.b);
+    else if (e.type === EV.BEND) post({ type: 'bend', value: (((e.b << 7) | e.a) - 8192) / 8192 });
+    else if (e.type === EV.PATCH) { state.patch = unpackPatch(fromHex(e.a)); patchChanged(false, false); queueEditor(); }
+  },
+  snapshot: () => ({ sel: { ...state.sel }, patch: clone(state.patch), dirty: state.dirty }),
+  restore: (snap) => {
+    if (!snap || !snap.patch) return;
+    state.sel = { ...snap.sel }; state.patch = normalizePatch(clone(snap.patch)); state.dirty = !!snap.dirty;
+    post({ type: 'patch', patch: state.patch }); post({ type: 'bend', value: 0 });
+    refreshAll();
+  },
+  state: () => renderRecorder(),
+});
+const TAKE_SLOTS = 8;
+const secs = (ms) => (Math.max(0, ms) / 1000).toFixed(1);
+function renderRecorder() {
+  const r = recorder, now = nowMs();
+  const label = { STOP: r.events.length ? 'STOPPED' : 'NO TAKE', ARMED: 'ARMED: PLAY A NOTE', REC: 'RECORDING', PLAY: 'PLAYING', DUB: 'OVERDUB' }[r.state];
+  let t = label;
+  if (r.state === ST.REC) t += `  ${secs(r.position(now))} s`;
+  else if (r.events.length) t += `  ${secs(Math.min(r.position(now), r.len))} / ${secs(r.len)} s`;
+  if (r.events.length) t += `  ${r.events.length} events${r.top ? `, ${r.top} dub${r.top > 1 ? 's' : ''}` : ''}`;
+  if (r.full) t += '  FULL';
+  $('recStatus').textContent = t;
+  $('recStatus').classList.toggle('rec', r.state === ST.REC || r.state === ST.DUB || r.state === ST.ARMED);
+  $('recBtn').classList.toggle('on', r.state === ST.REC || r.state === ST.DUB || r.state === ST.ARMED);
+  $('playBtn').classList.toggle('on', r.state === ST.PLAY || r.state === ST.DUB);
+  $('undoBtn').disabled = !r.top || r.state !== ST.PLAY && r.state !== ST.STOP;
+  document.querySelectorAll('#loopSeg button').forEach((b) => b.classList.toggle('on', (b.dataset.v === 'once') === r.once));
+  $('lcdMode').textContent = r.state === ST.STOP ? (state.mode === 'poly' ? `POLY${state.voices}` : 'AUTH') : r.state === ST.ARMED ? 'ARM' : r.state;
+}
+function fillTakeSlots() {
+  const sel = $('takeSlot'), k = sel.value || '1';
+  sel.innerHTML = '';
+  for (let i = 1; i <= TAKE_SLOTS; i++) {
+    const o = document.createElement('option');
+    o.value = String(i);
+    o.textContent = `${i}${load('gb1.take.' + i, null) ? ' *' : ''}`;
+    sel.appendChild(o);
+  }
+  sel.value = k;
+}
+let recTimer = null;
+function recRun() {
+  recorder.run(nowMs());
+  const active = recorder.state !== ST.STOP;
+  if (active && !recTimer) recTimer = setInterval(() => { recorder.run(nowMs()); }, 4);
+  if (!active && recTimer) { clearInterval(recTimer); recTimer = null; }
+}
+setInterval(() => { recRun(); if (recorder.state !== ST.STOP) renderRecorder(); }, 100);
+$('recBtn').addEventListener('click', () => { if (!ctx) startAudio(); recorder.rec(nowMs()); recRun(); renderRecorder(); });
+$('playBtn').addEventListener('click', () => { if (!ctx) startAudio(); recorder.play(nowMs()); recRun(); renderRecorder(); });
+$('undoBtn').addEventListener('click', () => { recorder.undo(nowMs()); renderRecorder(); });
+document.querySelectorAll('#loopSeg button').forEach((b) => b.addEventListener('click', () => { recorder.once = b.dataset.v === 'once'; renderRecorder(); }));
+$('takeSave').addEventListener('click', () => {
+  if (!recorder.events.length || recorder.state === ST.REC || recorder.state === ST.DUB) { msg('Nothing to save: record a take first.'); return; }
+  try { localStorage.setItem('gb1.take.' + $('takeSlot').value, JSON.stringify(recorder.toJSON())); msg(`Take saved in slot ${$('takeSlot').value}.`); }
+  catch (e) { msg('This browser would not keep the take (storage full or blocked). Use EXPORT TAKE instead.'); }
+  fillTakeSlots();
+});
+$('takeLoad').addEventListener('click', () => {
+  const t = load('gb1.take.' + $('takeSlot').value, null);
+  if (!t) { msg(`Take slot ${$('takeSlot').value} is empty.`); return; }
+  try { recorder.load(t); msg(`Take ${$('takeSlot').value} loaded. Press PLAY.`); } catch (e) { msg('Could not load that take: ' + e.message); }
+  renderRecorder();
+});
+$('takeExport').addEventListener('click', () => {
+  if (!recorder.events.length) { msg('Nothing to export: record a take first.'); return; }
+  download(`gb1-take-${$('takeSlot').value}.json`, recorder.toJSON());
+});
+$('takeImport').addEventListener('change', (e) => {
+  const f = e.target.files[0];
+  if (f) f.text().then((txt) => { try { recorder.load(JSON.parse(txt)); msg(`Take imported (${recorder.events.length} events). Press PLAY.`); } catch (err) { msg('Not a GB-1 take: ' + err.message); } renderRecorder(); });
+  e.target.value = '';
+});
 
 // ------------------------------------------------------------------ library
 function msg(t) { $('libMsg').textContent = t; }
@@ -503,7 +650,15 @@ $('startBtn').addEventListener('click', () => startAudio());
 $('start').addEventListener('click', (e) => { if (e.target === $('start')) startAudio(); });
 $('prevPatch').addEventListener('click', () => stepPatch(-1));
 $('nextPatch').addEventListener('click', () => stepPatch(1));
-$('patchSelect').addEventListener('change', (e) => { const v = e.target.value; selectPatch(v[0], +v.slice(1)); e.target.blur(); });
+$('patchSelect').addEventListener('change', (e) => { const v = e.target.value; userSelectPatch(v[0], +v.slice(1)); e.target.blur(); });
+$('fm1Pull').addEventListener('click', () => { fm1Send(0x5d, 0); fm1Msg('Reading the FM-1\'s patch.'); });
+$('fm1Push').addEventListener('click', () => { fm1SendFrame(0x50, Math.max(0, Math.min(127, +$('fm1Slot').value - 1))); });
+$('fm1Store').addEventListener('click', async () => {
+  const slot = Math.max(0, Math.min(127, +$('fm1Slot').value - 1));
+  if (!confirm(`Store ${state.patch.name.trim()} in the FM-1's slot ${slot + 1} and keep its library in flash?`)) return;
+  await fm1SendFrame(0x5b, slot);
+  setTimeout(() => fm1Send(0x4e, 0), 200);
+});
 document.querySelectorAll('#modeSeg button').forEach((b) => b.addEventListener('click', () => {
   state.mode = b.dataset.v; saveSettings();
   document.querySelectorAll('#modeSeg button').forEach((x) => x.classList.toggle('on', x === b));
@@ -536,6 +691,8 @@ $('master').value = state.master;
 $('voices').value = String(state.voices);
 document.querySelectorAll('#modeSeg button').forEach((x) => x.classList.toggle('on', x.dataset.v === state.mode));
 refreshAll();
+fillTakeSlots();
+renderRecorder();
 initMidi();
 
 // Debug / automation hook (used by the Playwright check; handy from the console too).
@@ -554,4 +711,7 @@ window.gb1 = {
   state: () => ({ mode: state.mode, voices: state.voices, patch: state.patch.name, audio: ctx ? ctx.state : 'off', sampleRate: ctx ? ctx.sampleRate : 0 }),
   ccMap: () => Object.fromEntries(Object.entries(CC_MAP).map(([k, v]) => [k, v[0]])),
   lastViz: null,
+  recorder,
+  midi: (...data) => onMidi({ data: Uint8Array.from(data) }),   // a MIDI message as if from a port (tests)
+  patch: () => clone(state.patch),
 };

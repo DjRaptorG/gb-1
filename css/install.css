@@ -1,0 +1,62 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* Copyright (C) 2026 Amy (DjRaptorG) and Rai */
+/* The installer page, on top of style.css (same DMG palette). */
+
+[hidden] { display: none !important; }
+
+.brand { flex-wrap: wrap; }
+.topnav { margin-left: auto; display: flex; gap: 14px; font-size: 13px; }
+.topnav a { color: var(--navy); text-underline-offset: 3px; }
+.topnav a[aria-current] { text-decoration: none; font-weight: 700; }
+
+.lcd-row > span:first-child { flex: none; }
+.lcd-val { text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.bar { height: 12px; margin: 8px 0 2px; background: var(--lcd2); border-radius: 1px; overflow: hidden; }
+.bar i { display: block; height: 100%; width: 0; background: var(--lcd0); transition: width .2s linear; }
+
+main a { color: var(--navy); text-underline-offset: 2px; }
+.panel p { margin: 6px 0; }
+.panel h3 { margin: 10px 0 4px; font-size: 13px; letter-spacing: 2px; color: var(--ab); }
+.hint.big { font-size: 12px; margin: 0 0 6px; }
+.tight { margin: 4px 0; padding-left: 20px; }
+.tight li { margin: 4px 0; }
+code { font-size: 12px; background: rgba(255, 255, 255, .35); padding: 0 3px; border-radius: 3px; overflow-wrap: anywhere; }
+
+.panel.warn { background: var(--ab); color: #fff; }
+.panel.warn h2 { color: #fff; }
+
+.step h2 .num {
+  display: inline-flex; width: 22px; height: 22px; border-radius: 50%; align-items: center; justify-content: center;
+  background: var(--bezel); color: #f0f0f4; font-size: 12px; margin-right: 4px;
+}
+.step[data-state="current"] h2 .num { background: var(--ab); }
+.step[data-state="done"] h2 .num { background: var(--lcd1); }
+.step[data-state="done"] h2 .num::after { content: ""; }
+
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 10px 0 4px; font-size: 13px; }
+.facts dt { color: var(--ink-soft); }
+.facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.facts .hash { font-size: 11px; }
+@media (max-width: 480px) {
+  .facts { grid-template-columns: 1fr; gap: 0; }
+  .facts dd { margin-bottom: 6px; }
+}
+
+.note { padding: 8px 10px; border-left: 4px solid var(--navy); background: rgba(255, 255, 255, .28); border-radius: 4px; }
+.note.bad { border-color: var(--ab); }
+.check { display: flex; gap: 8px; align-items: flex-start; margin: 10px 0; cursor: pointer; }
+.check input { width: 20px; height: 20px; margin: 0; flex: none; accent-color: var(--lcd1); }
+.backup { margin-bottom: 4px; }
+.force { margin-top: 14px; padding: 10px 12px; border: 2px dashed var(--ab); border-radius: var(--radius); }
+
+.pill:disabled { opacity: .45; cursor: default; transform: none; }
+.status { font-weight: 700; }
+.status.ok { color: var(--lcd1); }
+.status.bad { color: var(--ab); }
+.log, .code {
+  margin: 8px 0; padding: 8px 10px; background: var(--lcd0); color: var(--lcd3); border-radius: 6px;
+  font-size: 11px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%;
+}
+.log { min-height: 64px; max-height: 260px; overflow-y: auto; }
+.help { font-size: 13px; }
+footer .hint { max-width: 640px; margin: 4px auto; }

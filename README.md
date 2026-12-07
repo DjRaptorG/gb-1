@@ -9,6 +9,10 @@ groovebox. The web version is the sound-design prototype, and later the patch ma
 
 By [Amy (DjRaptorG)](https://github.com/DjRaptorG) for [Rai](https://github.com/tsali).
 
+**[Play it](https://djraptorg.github.io/gb-1/)** in Chrome, Edge, Firefox or Safari.
+**[Install it on an FM-1](https://djraptorg.github.io/gb-1/install.html)** from Chrome or Edge over USB, or with the
+[command line installer](#installing).
+
 ## Run it
 
 Plain static files, no build step, no dependencies. Serve the folder over HTTP (an AudioWorklet will not load from
@@ -70,6 +74,36 @@ frame** (65,536 master clocks, the envelope clock's rate), the way a GB music dr
 - **WebMIDI**: note on and off, velocity (sets the envelope's initial volume, or the wave output level for soft
   notes), pitch bend (2 semitones, settable on the page or with RPN 0), program change (patch number, factory then
   user), mod wheel and the CC map below.
+
+### Recording
+
+A performance recorder and looper, the same on the page and on the FM-1 (`js/recorder.js`,
+`firmware/src/gb1_take.c`). It records what you play, not steps.
+
+- **REC** arms. Recording starts with the first note, so there is no dead air at the start.
+- **REC** again closes the take and loops it straight away. **PLAY** instead closes it and stops.
+- **REC** while a take plays overdubs a new layer on it; **REC** again closes the layer and keeps playing.
+  **UNDO DUB** (on the FM-1: ALGORITHM on the TAKE page) removes the last layer.
+- **PLAY** plays or stops the take. **LOOP** or **ONCE** decides what happens at its end.
+- A take holds up to 2,000 events: notes with their velocity, patch changes, the patch CCs, the mod wheel, the
+  sustain pedal, pitch bend and patch edits (the editor on the page, the patch knobs on the FM-1), each at its
+  millisecond. When it is full, recording stops and the page or the FM-1 says FULL.
+- A take keeps the patch it started with. If it changes the patch along the way, every pass starts from that patch
+  again, so each pass sounds the same.
+- Playback goes through the same voices as the keys, so you can play over it.
+- The page keeps 8 takes in this browser (localStorage) and exports and imports them as JSON. The FM-1 keeps 8
+  takes in flash.
+
+### Playing the web synth from the FM-1
+
+With GB-1 0.2 on an FM-1 connected over USB, the page picks the port named like an FM-1 as its MIDI input by itself
+and shows "FM-1 connected". The FM-1's keys play the page (MIDI notes on channel 1), and its knobs edit the page's
+patch: the knobs that have a CC in the map below send it as they turn, and every other edit reaches the page
+through the channel 16 protocol (the FM-1 says its patch changed with `3C`, the page reads it with `5D`). To hear
+only the browser, set **LOCAL OFF** on the FM-1 (GLO, GLO again, knob 2): the FM-1 goes silent and only sends MIDI.
+
+The page's FM-1 box also has **GET FM-1 PATCH**, **SEND TO FM-1** (play this patch on the FM-1 now, not stored)
+and **STORE IN FM-1 SLOT** (store it in a library slot and keep the library in flash), over the same protocol.
 
 ### MIDI CC map
 
@@ -205,28 +239,40 @@ node tools/render-demos.mjs demos/
 renders short WAV demos (22,050 Hz mono) offline from the same core: arp chords, wave bass with echo lead, noise
 drums, sweep effects and a POLY pad.
 
+```sh
+node tests/recorder.test.mjs   # the recorder: timing, overdub and undo, once, a full take, JSON round trip
+node tests/install.test.mjs    # the install page's logic against a simulated FM-1 on mocked WebMIDI ports
+```
+
 `window.gb1` in the page is a small automation and debug hook (`gb1.noteOn(60)`, `gb1.selectPatch('KICK')`,
-`gb1.setMode('poly', 6)`, `gb1.state()`).
+`gb1.setMode('poly', 6)`, `gb1.state()`, `gb1.recorder`, `gb1.midi(0xB0, 70, 96)`).
 
 ## Files
 
 | File | What |
 | --- | --- |
 | `index.html`, `css/style.css` | the page |
+| `install.html`, `css/install.css`, `js/install-page.js`, `js/gb1install.js` | the web installer |
+| `js/vendor/fm1ota.js`, `js/vendor/fm1pkg.js` | the FM-1 update protocol over WebMIDI and the package reader (Felucca, GPL-3.0, unmodified) |
+| `js/recorder.js` | the take recorder |
+| `firmware/releases/` | the released packages, served to the web installer |
+| `firmware/stock/` | M-VAVE's FM-1 V15 recovery image (Apache-2.0, unmodified) for "Restore stock" |
 | `js/apu.js` | the DMG APU core (pure, portable) |
 | `js/engine.js` | the driver: voices, modes, modulation, patch format, 64-byte frame |
 | `js/worklet.js` | the AudioWorkletProcessor hosting the engine |
 | `js/patches.js` | the factory bank |
 | `js/ui.js` | editor, keyboards, WebMIDI, library |
-| `tests/apu.test.mjs` | Node tests |
+| `tests/*.test.mjs` | Node tests |
 | `tools/render-demos.mjs` | offline WAV renderer |
 | `firmware/`, `build.sh`, `tools/*.py`, `tools/gen_factory.mjs`, `tests/fw/`, `docs/` | the FM-1 firmware (below) |
 
 ## FM-1 firmware
 
-Version 0.1, the first build. It compiles and passes every check of the build and every test that runs on a
-computer, but **it has not yet run on a real FM-1**: the sound, the screen, the knobs, saving to flash and MIDI
-over USB are untested on hardware. Treat it as a test build until someone has played it.
+Version 0.2. Version 0.1 ran on a real FM-1 (flash chip 0xB36014): the sound, the keys and patch select, editing
+and SAVE, a saved patch surviving a power cycle, and the AUTHENTIC and POLY modes all worked. 0.2 adds the take
+recorder, MIDI out for playing the web synth, LOCAL OFF and a fix for a thump in the web synth; those pass every
+test that runs on a computer but **have not yet been tried on hardware**. The GLOBAL page's audio load figure has
+not been read on hardware yet either.
 
 ### What it is
 
@@ -253,8 +299,8 @@ Deliberate differences from the web version:
 
 - The FM-1's keys have no velocity, so they play at full velocity (the patch's volume as set). MIDI notes keep
   their velocity.
-- When a voice wakes from silence, its output capacitor starts settled to its new routing. The web engine renders
-  the NR51 change of a patch's first note as a full-scale thump (a real DMG would have settled while idle).
+- (Since 0.2 the web engine settles a waking voice's output capacitor too, as the firmware always did, so the first
+  note after a patch change no longer thumps in the browser.)
 
 ### The panel
 
@@ -269,17 +315,30 @@ Deliberate differences from the web version:
 | FX | NOISE: volume, envelope, clock shift, divisor. Again: NOISE 2: 7-bit, key tracking, length, pan |
 | LFO | MOD: vibrato depth, rate, delay, portamento |
 | ARP | ARP: speed and notes 2 to 4 (ALGORITHM: off or 1 to 4 notes). Again: PATCH: note 1, velocity, legato, type |
-| GLO | GLOBAL: mode (AUTH / POLY), voices, grit, bend range, and the audio load. Again: MASTER (NR50) |
-| SEL | turns the page's channel on or off |
+| GLO | GLOBAL: mode (AUTH / POLY), voices, grit, bend range, and the audio load. Again: MASTER (NR50) and LOCAL (OFF: silent, MIDI out only) |
+| SEL | turns the page's channel on or off. On TAKE: loads the take in K1's slot |
 | SELECT | steps through the pages |
-| PLAY | all notes off |
+| REC | arm, record, overdub (see [Recording](#recording)); its LED blinks when armed, lights while recording |
+| PLAY | play or stop the take; its LED lights while it plays |
+| SEQ | TAKE: the recorder's state, time, events and the 8 slots. K1 the slot, K2 LOOP / ONCE, SAVE keeps the take in the slot, SEL loads it, ALGORITHM undoes the last overdub |
+
+PLAY no longer means all notes off (it did in 0.1); MIDI CC 120 or 123 still silences everything. The footer shows
+ARM, REC, PLAY or DUB on every page while the recorder runs.
 
 ### MIDI
 
 Notes on every channel; program change picks a library slot; pitch bend (2 semitones, RPN 0 sets up to 24); the
 CC map above (mod wheel, portamento, master, pan, sustain, CCs 70 to 84, 120 and 123), on channels 1 to 15 and on
-16 where it does not clash with the page's CCs below. The FM-1 sends nothing for its own knobs; it sends `28 s`
-on channel 16 when the slot changes, and the replies below.
+16 where it does not clash with the page's CCs below. Notes and CCs from MIDI are recorded into a take like the
+keys.
+
+MIDI out (USB only; the TRS jack is an input on this platform), so the FM-1 can play the web synth or anything else:
+the keys as notes on channel 1 (velocity 127), a take's playback as notes on channel 1, and the knobs that have a
+CC in the map as that CC on channel 1, at most one every 2 ms: PULSE 1 and 2 DUTY (70, 71), SWEEP TIME (76),
+SWEEP SHIFT (75, its size), RELEASE (72), MOD DEPTH and RATE (77, 78), PORTA up to 63 (5), ARP SPEED (79), WAVE
+LEVEL (81), NOISE SHIFT (82), 7-BIT (83) and MASTER (7). Each value is chosen so the map's scaling gives the knob's
+value back. Every other edit reaches a page through `3C` below. On channel 16 it also sends `28 s` when the slot
+changes, and the replies below.
 
 ### Patch transfer (channel 16 CCs, no SysEx)
 
@@ -302,7 +361,10 @@ at most every 200 ms. Whatever frame it takes, it first makes safe exactly as th
 A slot is empty when its first byte is 0.
 
 The library lives at flash 0xB0000 to 0xB4000, past OPN-1's (0x97000) and SID-1's (0xA7000 to 0xB0000) stores,
-so switching between the three keeps all their patches.
+so switching between the three keeps all their patches. The 8 take slots are 8 KiB each at 0xB4000 to 0xC4000, a
+header (with a CRC) written last, so a save cut short reads as an empty slot. That area is inside the region other
+Felucca-platform firmwares may use for their own data, so installing another firmware can overwrite saved takes;
+a damaged take is never loaded.
 
 ### Identity
 
@@ -330,10 +392,57 @@ hardware register, or when RAM-resident code calls into flash (`docs/RULES.md`).
 
 ### Installing
 
-Not before it has been tried on hardware by someone ready to use the USB rescue. Then, with the FM-1 on USB and
-nothing else using its MIDI port: `python3 tools/fm1_install.py gb1-0.1.fwsc` (needs `mido` and `python-rtmidi`).
-If it ever fails to start, hold OCT- while switching it on for the USB rescue, and install again. The
-[FM-1 Firmware Hub](https://fm1.designburgapps.com) puts the official firmware back.
+**From the browser:** the [web installer](https://djraptorg.github.io/gb-1/install.html), in Chrome or Edge on a
+computer, with the FM-1 on USB. It reads the FM-1's identity and shows it before writing, downloads the package
+from this site and checks its SHA-256 against the one built into the page, asks for a backup, writes, and waits
+until the FM-1 has restarted as `FM-1_935`. It can also put M-VAVE's stock V15 back. The page cannot read the
+FM-1's flash or its flash chip's ID over MIDI; for a full backup, read the flash with a hardware programmer first.
+
+**From the command line.** You need the FM-1 plugged in over USB and Python 3. The commands below run from the
+GB-1 project folder:
+
+1. Get the project: **Code > Download ZIP** on GitHub and unzip it, or
+   `git clone https://github.com/DjRaptorG/gb-1.git`.
+2. The package is in the project as `firmware/releases/gb1-0.2.fwsc`, and attached to the
+   [latest release](https://github.com/DjRaptorG/gb-1/releases/latest).
+
+Close anything else that talks to the FM-1 over MIDI first, including the GB-1 pages and any DAW. On Windows only
+one program at a time can use it.
+
+**Windows.** Install Python from [python.org](https://www.python.org/downloads/), ticking "Add python.exe to PATH".
+Open Command Prompt in the project folder and run:
+
+```bat
+py -m pip install mido python-rtmidi
+py tools\fm1_install.py firmware\releases\gb1-0.2.fwsc
+```
+
+**macOS.** Install Python from [python.org](https://www.python.org/downloads/) (or `brew install python`). Open
+Terminal in the project folder and run:
+
+```sh
+python3 -m venv ~/.venv/fm1
+~/.venv/fm1/bin/pip install mido python-rtmidi
+~/.venv/fm1/bin/python tools/fm1_install.py firmware/releases/gb1-0.2.fwsc
+```
+
+**Linux.** On Debian or Ubuntu:
+
+```sh
+sudo apt install python3-mido python3-rtmidi
+python3 tools/fm1_install.py firmware/releases/gb1-0.2.fwsc
+```
+
+On other distributions, use the macOS commands (Python's `venv` module may be a separate package).
+
+The installer shows the package and the FM-1's identity and asks before it writes anything. The FM-1 then restarts
+into GB-1, shows its version on the screen and appears to the computer as **GB-1 FM-1**.
+`tools/fm1_install.py --info` shows what the connected FM-1 runs. If an install is cut off, run the same command
+again and it finishes. If the FM-1 ever fails to start, hold OCT- while switching it on for the USB rescue, and
+install again.
+
+To go back to M-VAVE's firmware, use the web installer's "Restore stock M-VAVE V15", M-VAVE's
+[FM1 workbench](https://open.m-vave.com/fm1-workbench), or the [FM-1 Firmware Hub](https://fm1.designburgapps.com).
 
 Installing custom firmware on an FM-1 is at the owner's own risk; GB-1 comes with no warranty (GPL-3.0 sections 15
 and 16).
@@ -343,8 +452,11 @@ and 16).
 1. **Phase 1:** the web synth, the chip accuracy tests, the patch format. Done.
 2. **C core:** `apu.js` and the driver in integer-only C, tested sample for sample against the JS core. Done
    (`firmware/src/gb_apu.c`, `gb1.c`, `tests/fw/`).
-3. **FM-1 firmware:** 0.1 builds; next, playing it on a real FM-1, then this page as the patch manager over MIDI
-   (the channel 16 protocol above), and an install page.
+3. **FM-1 firmware:** 0.1 played on a real FM-1. 0.2: the take recorder, MIDI out and LOCAL OFF to play the web
+   synth from the FM-1, the page following the FM-1's patch, and the web installer.
+4. **0.3:** a STEP mode beside the recorder (SEQ switching RECORD / STEP): 16 to 64 steps, four lanes for the four
+   channels, note, rest, tie and accent per step, tempo and swing, 8 patterns in flash, and the same in the page
+   with a clickable grid.
 
 ## Credits
 
@@ -358,6 +470,18 @@ GB-1's firmware stands on the FM-1 platform others built and shared under the GP
   its channel 16 patch protocol. None of SID-1's chip emulation or branding is in GB-1.
 - [Dinghy](https://github.com/zvenson/dinghy) by zvenson: the platform wiring, the host mode and the build checks.
 - The Press Start 2P font by CodeMan38 (SIL OFL 1.1).
+
+The web installer:
+
+- `js/vendor/fm1ota.js` and `fm1pkg.js`, the FM-1 USB-MIDI update protocol (M-UPGRADE compatible) over WebMIDI, are
+  Felucca's (Leo Kuroshita, Hügelton Instruments, GPL-3.0), taken unmodified from
+  [CRT-4](https://github.com/devrvega/CRT-4) by devrvega (commit 661fc79).
+- The install flow follows [GameDude](https://chancethemaker.github.io/gamedude-fm1-smk/)'s page (ChanceTheMaker):
+  connect, confirm, a verified download with no file picker, a log to save, the restart verified, a restore path.
+- The backup gate, the separate force flash and the named connection failures follow M-VAVE's
+  [FM1 workbench](https://github.com/m-vave/fm1_open).
+- `firmware/stock/FM-1_015.fwsc` is M-VAVE's FM-1 V15 recovery image, published by M-VAVE under the Apache License
+  2.0 in [m-vave/fm1_open](https://github.com/m-vave/fm1_open), unmodified (`firmware/stock/README.md`).
 
 See [LICENSING.md](LICENSING.md) for who made which file.
 
