@@ -1,3 +1,6 @@
 demos/
 node_modules/
 .DS_Store
+build/
+tools/__pycache__/
+tests/fw/__pycache__/

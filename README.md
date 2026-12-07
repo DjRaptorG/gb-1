@@ -1,11 +1,11 @@
 # GB-1
 
-**A Game Boy (DMG) sound chip you play as a synth, in the browser.**
+**A Game Boy (DMG) sound chip you play as a synth, in the browser and on the M-VAVE FM-1.**
 
 GB-1 emulates the original Game Boy's audio unit (the APU) and turns it into a "pick a patch, play it on the keys"
 chip synth, in the spirit of putchdev's OPN-1 and SID-1 firmwares for the M-VAVE FM-1. It is not a tracker or a
-groovebox. This web version is Phase 1: the sound-design prototype, and later the patch manager, for a GB-1
-firmware on the FM-1.
+groovebox. The web version is the sound-design prototype, and later the patch manager; the FM-1 firmware
+(`firmware/`, [below](#fm-1-firmware)) runs the same chip and driver, ported to integer C.
 
 By [Amy (DjRaptorG)](https://github.com/DjRaptorG) for [Rai](https://github.com/tsali).
 
@@ -220,18 +220,153 @@ drums, sweep effects and a POLY pad.
 | `js/ui.js` | editor, keyboards, WebMIDI, library |
 | `tests/apu.test.mjs` | Node tests |
 | `tools/render-demos.mjs` | offline WAV renderer |
+| `firmware/`, `build.sh`, `tools/*.py`, `tools/gen_factory.mjs`, `tests/fw/`, `docs/` | the FM-1 firmware (below) |
+
+## FM-1 firmware
+
+Version 0.1, the first build. It compiles and passes every check of the build and every test that runs on a
+computer, but **it has not yet run on a real FM-1**: the sound, the screen, the knobs, saving to flash and MIDI
+over USB are untested on hardware. Treat it as a test build until someone has played it.
+
+### What it is
+
+The same chip and driver as the web page, ported to integer C on the FM-1's platform (Felucca, by way of SID-1):
+
+- `firmware/src/gb_apu.c` is `js/apu.js` in C, with no float, no 64-bit division and no allocation. Every
+  channel's timer still counts the 4,194,304 Hz master clock (period `2048 - x`, 131072 / 65536 Hz bases, the LFSR
+  clocked at `divisor << shift`), but the renderer takes a sample's worth of cycles (95 or 96 at 44.1 kHz) at a
+  time and only handles the timer expiries inside it; the frame sequencer splits a buffer at the exact cycle it
+  ticks. The DACs, NR51, NR50, the output capacitor and the clean mode's 12 kHz low-pass are fixed point (Q14 per
+  chip, Q15 out). The render loop runs from RAM.
+- `firmware/src/gb1.c` is `js/engine.js` in C: AUTHENTIC (one APU, mono legato) and POLY (1 to 8 APUs, default 6,
+  the voice released longest ago or else the oldest), the 64 Hz driver frame for vibrato, arpeggio, portamento,
+  pitch bend and the wave channel's software release, per-channel delays, fixed notes and noise key tracking.
+  Pitches are kept in 1/256 semitones and turned into periods with tables (`tools/gen_gb_tables.py`).
+- The main loop is the only writer of a register write queue that the audio interrupt drains before it renders,
+  as SID-1 does. Register writes therefore land on the next 5.8 ms audio buffer, so a driver frame can be up to
+  one buffer early or late (SID-1 works the same way at 50 Hz).
+- A library of 128 slots in flash, starting with the 29 factory patches. `firmware/src/gb1_factory.h` is written
+  by `tools/gen_factory.mjs` straight from `js/patches.js` and `packPatch`, and the tests fail if it falls out of
+  step, so the two banks cannot drift.
+
+Deliberate differences from the web version:
+
+- The FM-1's keys have no velocity, so they play at full velocity (the patch's volume as set). MIDI notes keep
+  their velocity.
+- When a voice wakes from silence, its output capacitor starts settled to its new routing. The web engine renders
+  the NR51 change of a patch's first note as a full-scale thump (a real DMG would have settled while idle).
+
+### The panel
+
+| Control | What it does |
+| --- | --- |
+| Keys, OCT- OCT+ | play, three octaves each way. OCT- held at power-on is the USB rescue |
+| PRESETS | the library slot (empty ones skipped) |
+| SAVE | keep the patch as edited in its slot, and the global settings |
+| HOME | PULSE 1: duty, volume, envelope (down / hold / up and its period), pan. Again: SWEEP: time, shift (minus is down), CH1 length, release |
+| ENV | PULSE 2: duty, volume, envelope, pan. Again: TUNE: coarse, fine, delay, fixed note of the channel ALGORITHM picks |
+| EDIT | WAVE: level, shape, length, pan. Again: WAVE DRAW: step and value (ALGORITHM moves the step) |
+| FX | NOISE: volume, envelope, clock shift, divisor. Again: NOISE 2: 7-bit, key tracking, length, pan |
+| LFO | MOD: vibrato depth, rate, delay, portamento |
+| ARP | ARP: speed and notes 2 to 4 (ALGORITHM: off or 1 to 4 notes). Again: PATCH: note 1, velocity, legato, type |
+| GLO | GLOBAL: mode (AUTH / POLY), voices, grit, bend range, and the audio load. Again: MASTER (NR50) |
+| SEL | turns the page's channel on or off |
+| SELECT | steps through the pages |
+| PLAY | all notes off |
+
+### MIDI
+
+Notes on every channel; program change picks a library slot; pitch bend (2 semitones, RPN 0 sets up to 24); the
+CC map above (mod wheel, portamento, master, pan, sustain, CCs 70 to 84, 120 and 123), on channels 1 to 15 and on
+16 where it does not clash with the page's CCs below. The FM-1 sends nothing for its own knobs; it sends `28 s`
+on channel 16 when the slot changes, and the replies below.
+
+### Patch transfer (channel 16 CCs, no SysEx)
+
+SysEx belongs to the updater, so the page and the FM-1 talk in control changes on channel 16, exactly as SID-1's
+page does (SID-1's `docs/MIDI.md`), with GB-1's 64-byte frame in place of SID-1's 50 bytes. 14-bit values travel as
+a low 7 bits and a high 7 bits.
+
+| Page sends | FM-1 replies |
+| --- | --- |
+| `1F 0` | `1B 3` (3 is GB-1; SID-1 is 2), then `1C` major, `1D` minor, `1E` patch of the version (`1C 127`: a DEV build) |
+| `5B s`, 64 x (`52 lo`, `53 hi`), `54`, `55` | Store the frame in slot s. The checksum is the bytes' sum mod 2^14. Reply `3E s` taken, `3F s` refused |
+| `50 s`, the same frame | Play it now as slot s's patch (not stored; shown as edited). Reply `56 s` taken, `57 s` refused |
+| `5C s` | Read slot s: `30 s`, its 64 bytes as `32 lo` `33 hi` pairs, `34 lo` `35 hi`. Empty: `36 s` |
+| `5D 0` | Read the patch playing: `37 s`, the bytes and the checksum, then `38 e` (1: edited) |
+| `5E s` | Empty slot s. Reply `3D s` |
+| `4E 0` | Keep the library and the settings in flash. Reply `6E 4E` at once, then `4D r` (0 kept, 4 erase failed, 5 write failed). The sound drops out for a moment |
+
+The FM-1 sends `3C s` when the patch playing changes on the FM-1 itself (PRESETS, a knob, a program change, a CC),
+at most every 200 ms. Whatever frame it takes, it first makes safe exactly as the page's `normalizePatch` would.
+A slot is empty when its first byte is 0.
+
+The library lives at flash 0xB0000 to 0xB4000, past OPN-1's (0x97000) and SID-1's (0xA7000 to 0xB0000) stores,
+so switching between the three keeps all their patches.
+
+### Identity
+
+GB-1 answers **FM-1_935** in every build (the version is in the version CCs and on the screen, not in the
+identity). The installers only resume an interrupted update for `FM-1_9NN` identities, and on The Firmware Hub's
+catalogue of 2026-12-07 every number from 900 to 999 is claimed by some listing, either as its exact identity or
+inside a range of identities it has used. 935 is one of the least contested: no listing uses it as its identity,
+and the only claim is sloopDX's range of old builds (`FM-1_93[0-689]`), which has since moved to 940. It is not
+SID-1's 960 or GameDude's 939. It should be registered with the hub when GB-1 is listed there.
+
+### Building
+
+You need Python 3 with Pillow, Node, the JieLi Linux toolchain (`tools/get_toolchain.sh`) and the JieLi AC79 SDK
+**AC79NN_SDK_V1.2.1** (tag `AC79NN_SDK_V1.2.1_2023-12-13`; the build checks its three files' hashes):
+
+```sh
+AC79_SDK=$HOME/fw-AC79_SDK_V1.2.1 sh build.sh --release 0.1   # -> build/gb1-0.1.fwsc, identity FM-1_935
+tests/fw/run_tests.sh       # the C core against js/apu.js, the driver, the page protocol, the generated headers
+tests/fw/run_host.sh        # the app on this computer -> build/host/gb1.wav and its screens
+node tools/gen_factory.mjs  # after changing js/patches.js: rewrites firmware/src/gb1_factory.h
+```
+
+The build fails when the image, the RAM or the pool is too big, when code outside `firmware/hal/` touches a
+hardware register, or when RAM-resident code calls into flash (`docs/RULES.md`).
+
+### Installing
+
+Not before it has been tried on hardware by someone ready to use the USB rescue. Then, with the FM-1 on USB and
+nothing else using its MIDI port: `python3 tools/fm1_install.py gb1-0.1.fwsc` (needs `mido` and `python-rtmidi`).
+If it ever fails to start, hold OCT- while switching it on for the USB rescue, and install again. The
+[FM-1 Firmware Hub](https://fm1.designburgapps.com) puts the official firmware back.
+
+Installing custom firmware on an FM-1 is at the owner's own risk; GB-1 comes with no warranty (GPL-3.0 sections 15
+and 16).
 
 ## Roadmap
 
-1. **Phase 1 (this):** the web synth, the chip accuracy tests, the patch format.
-2. **C core:** port `apu.js` and the driver to integer-only C (no FPU on the FM-1: Q15 mixing, the high-pass as a
-   fixed-point one-pole, the pitch table computed offline), and test it sample for sample against the JS core.
-3. **FM-1 firmware:** the C core on the FM-1, played from its keys and knobs, patches in flash in the 64-byte frame,
-   with this page becoming the patch manager over MIDI (as SID-1's page does).
+1. **Phase 1:** the web synth, the chip accuracy tests, the patch format. Done.
+2. **C core:** `apu.js` and the driver in integer-only C, tested sample for sample against the JS core. Done
+   (`firmware/src/gb_apu.c`, `gb1.c`, `tests/fw/`).
+3. **FM-1 firmware:** 0.1 builds; next, playing it on a real FM-1, then this page as the patch manager over MIDI
+   (the channel 16 protocol above), and an install page.
+
+## Credits
+
+GB-1's firmware stands on the FM-1 platform others built and shared under the GPL:
+
+- [Felucca](https://github.com/hugelton/Felucca) by Leo Kuroshita (@kurogedelic, Hügelton Instruments): the FM-1
+  platform (boot, USB, the updater and its loader, audio, panel, flash), with the changes of
+  [SLOOP](https://github.com/isod89/sloop-fm1) by isod89.
+- [SID-1](https://github.com/putchdev/sid-1) and [OPN-1](https://github.com/putchdev/opn-1) by putchdev: GB-1's
+  firmware tree is SID-1 1.0.1's platform, its build, its write-queue audio pattern, its patch library store and
+  its channel 16 patch protocol. None of SID-1's chip emulation or branding is in GB-1.
+- [Dinghy](https://github.com/zvenson/dinghy) by zvenson: the platform wiring, the host mode and the build checks.
+- The Press Start 2P font by CodeMan38 (SIL OFL 1.1).
+
+See [LICENSING.md](LICENSING.md) for who made which file.
 
 ## License
 
-GPL-3.0 (see `LICENSE`), matching the FM-1 firmware platform it will run on: the Felucca platform by Leo Kuroshita (@kurogedelic, Hügelton Instruments) and putchdev's SID-1 / OPN-1, which GB-1's firmware builds on. Copyright (C) 2026 Amy (DjRaptorG) and Rai. Not affiliated with Nintendo or M-VAVE.
+GPL-3.0 (see `LICENSE`), the licence of the FM-1 firmware platform it runs on. Copyright (C) 2026 Amy (DjRaptorG)
+and Rai for GB-1's own code; the platform files keep their authors' copyright (LICENSING.md). If you give someone a
+firmware built from this tree, give them its source too. Not affiliated with Nintendo, M-VAVE or the authors of the
+projects above.
 
-Not affiliated with Nintendo. "Game Boy" is a trademark of Nintendo, used here only to describe the hardware
-being emulated.
+"Game Boy" is a trademark of Nintendo, used here only to describe the hardware being emulated. "M-VAVE" and "FM-1"
+belong to their owners; "Felucca" and "Hügelton Instruments" are names of Hügelton Instruments.

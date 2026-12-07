@@ -1,0 +1,36 @@
+# Licensing
+
+GB-1 is free software under the GNU General Public License, version 3 only (`GPL-3.0-only`, full text in `LICENSE`).
+If you give someone a firmware built from it, give them its complete source under the same licence too.
+
+## Who made what
+
+| | |
+| --- | --- |
+| The FM-1 platform: `firmware/hal/`, `firmware/loader/`, `firmware/crt0.S`, `firmware/app.ld`, `firmware/src/` (`usb.c`, `midi_uart.c`, `ota.c`, `recovery.c`, `lcd.c`, `gfx.c`, `libc.c`, `bootguard.h`, `uac_fir.h`), `tools/build.py`, `tools/fm1_install.py`, `tools/fm1pkg_make.py`, `tools/lz4blk.py`, `tools/get_toolchain.sh`, `build.sh` | Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments ([Felucca](https://github.com/hugelton/Felucca)), with the changes of [SLOOP](https://github.com/isod89/sloop-fm1) (isod89), as kept in putchdev's [SID-1](https://github.com/putchdev/sid-1) 1.0.1 (commit d73d09d) |
+| The wiring `firmware/src/platform.c`, the host mode `tests/fw/host.c`, `docs/API.md`, `docs/RULES.md` | zvenson ([Dinghy](https://github.com/zvenson/dinghy)), with OPN-1's and SID-1's changes (putchdev) |
+| `tools/gen_font.py`; the write-queue audio pattern, the library store and the channel 16 patch protocol in `firmware/src/gb1.c`; `tests/fw/library_test.py` and `tests/fw/run_host.sh`, adapted | The SID-1 authors (putchdev) |
+| GB-1's own code: `firmware/src/gb_apu.c`, `gb_apu.h`, `gb1.c`, `gb1_pitch.h`, the generated `gb1_tables.h` and `gb1_factory.h`, `tools/gen_gb_tables.py`, `tools/gen_factory.mjs`, `tests/fw/apu_test.c`, `tests/fw/gen_apu_ref.mjs`, `tests/fw/run_tests.sh`, and the web synth (`index.html`, `css/`, `js/`, `tests/apu.test.mjs`, `tools/render-demos.mjs`) | Copyright (C) 2026 Amy (DjRaptorG) and Rai |
+
+GB-1's changes to the platform files: its name, USB product string and identity (`platform.c`, `usb.c`,
+`tools/build.py`), its flash store address (`platform.c`), the host build switch (`platform.c`, `tests/fw/host.c`),
+and the app it builds (`tools/build.py`, `build.sh`). Their copyright and SPDX headers are kept as they were.
+
+None of SID-1's SID chip emulation (`sid.c`, `sid.h`, `sid_tables.h`, reSID) is in GB-1.
+
+## Third-party material
+
+| What | Licence | Where |
+| --- | --- | --- |
+| Press Start 2P by CodeMan38 (The Press Start 2P Project Authors), rendered into `firmware/gen/felucca_font.h` by `tools/gen_font.py` | SIL OFL 1.1 | `assets/fonts/PressStart2P-OFL.txt` |
+| JieLi AC79 SDK: `uboot.boot`, `cfg_tool.bin`, `eq_cfg_hw.bin` are read from your SDK checkout at build time and placed in the package; no SDK files are in this tree | Apache-2.0 | <https://gitee.com/Jieli-Tech/fw-AC79_AIoT_SDK> |
+
+## No warranty
+
+GB-1 comes with no warranty, as sections 15 and 16 of the GPL set out. Installing it on an FM-1 is done at the
+owner's own risk, and its authors accept no responsibility for damaged or unusable devices.
+
+## Trademarks
+
+"Game Boy" is a trademark of Nintendo. "Felucca" and "Hügelton Instruments" are names of Hügelton Instruments;
+"M-VAVE" and "FM-1" belong to their owners. GB-1 is not made or endorsed by any of them.
