@@ -4,12 +4,17 @@
  * player it drives) and the drawing helpers. js/chain.js is the same for the web synth; README.md "CHAIN mode" is
  * the manual.
  *
- * A chain is up to 16 steps; a step is a take slot (1..8) and how many times it plays (1..16). PLAY plays step
- * 1's take that many passes, then step 2's, and so on; then from step 1 again (LOOP) or it stops (ONCE). Each take
- * plays with its own patch, as the recorder plays it; its own LOOP / ONCE does not count here. The next take
- * starts at the very millisecond the last one ends (the recorder's clock moves on by the take's length, not by when
- * the main loop got there), so steps neither drift nor gap nor overlap: the old take's notes end, then the new
- * one's begin. A step whose slot holds no take is skipped, with a low buzz.
+ * A chain is up to 16 steps; a step is a slot and how many times it plays (1..16). Since 0.3.1 the slot is a take
+ * (T1..T8, codes 0..7), a STEP pattern (P1..P8, codes 8..15) or one of the demo song's patterns (D1..D8, codes
+ * 16..23, gb1_demo.h): "chain your loops into a song". PLAY plays step 1 that many passes (a pass of a pattern is
+ * its whole length), then step 2, and so on; then from step 1 again (LOOP) or it stops (ONCE). Each take plays with
+ * its own patch, as the recorder plays it; its own LOOP / ONCE does not count here. A demo step sets the demo patch;
+ * your patterns play with the patch playing. The next take starts at the very millisecond the last one ends (the
+ * recorder's clock moves on by the take's length, not by when the main loop got there), so steps neither drift nor
+ * gap nor overlap: the old take's notes end, then the new one's begin. Pattern to pattern is exact to the sample:
+ * the next pattern's step 1 is the sample after the last one's last step, at the next pattern's tempo (STEP's
+ * clock, gb1_step.c, keeps its grid while the tempo stays). A step whose slot holds nothing is skipped, with a low
+ * buzz.
  *
  *   CHAIN page   K1 the cursor (a step), K2 its take slot, K3 its repeats, K4 the chain's length. SEL inserts a step
  *                after the cursor (a copy of it), REC deletes the cursor's step, ALGORITHM switches LOOP / ONCE,
@@ -22,14 +27,20 @@
  * of the step's last repeat (JUMP AT STEP): K4 while playing. SEL jumps now: the hanging notes end and the queued
  * step (else the next) starts at once. Then the chain goes on in its stored order from there.
  *
- * Until a chain is edited or loaded, it is every take slot that holds a take, in order, once each.
- * Flash: 4 chains of 4 KiB at CHAIN_AT, the magic written last, with a CRC; a damaged one is never loaded. */
+ * Until a chain is edited or loaded, it is every take slot that holds a take, in order, once each. PRESETS past
+ * chain 4 is DEMO: the demo song, read-only (SAVE refuses; it lives in flash as const, never in your slots).
+ * Flash: 4 chains of 4 KiB at CHAIN_AT, the magic written last, with a CRC; a damaged one is never loaded. Version 1
+ * (0.3's) holds takes only and loads as it is; a chain with patterns is written as version 2, one of takes only
+ * still as version 1. */
 
 #define CHAIN_MAX 16u
 #define CHAIN_SLOTS 4u
 #define CHAIN_SLOT_LEN 0x1000u
 #define CHAIN_MAGIC 0x43314247u                 /* "GB1C" */
-#define CHAIN_VER 1u
+#define CHAIN_VER 2u                            /* 1: takes only (0.3); 2: patterns and demo patterns too */
+#define CHAIN_CODES 24u                         /* slot codes: 0..7 T1..T8, 8..15 P1..P8, 16..23 D1..D8 */
+#define CHAIN_DEMO CHAIN_SLOTS                  /* chn.bank: the demo song */
+enum { CK_TAKE, CK_PAT, CK_DEMO };              /* a slot code >> 3 */
 enum { RP_CHAIN_QUEUE = 0x08, RP_CHAIN_JUMP,   /* 0x08 the step queued (0: none), 0x09 the step jumped to */
        RP_CHAIN_STATE = 0x0C, RP_CHAIN_STEP, RP_CHAIN_SKIP, RP_CHAIN_SAVED, RP_CHAIN_LOADED, RP_CHAIN_EMPTY,
        RP_CHAIN_ASK_SAVE, RP_CHAIN_ERROR };     /* channel 16 CCs 0x0C..0x13 (README.md "Confirmations") */
@@ -37,6 +48,7 @@ typedef struct { uint32_t magic; uint8_t ver, n, once, quant; uint8_t slot[CHAIN
 static chain_t chn_c;                           /* the chain (magic and crc only in flash) */
 static struct {
     uint8_t cur, pass, cursor, bank, custom, used, next;   /* next: the step queued live, CHAIN_MAX: none */
+    uint8_t kind, demo_patch;                   /* the step playing: CK_*; the demo patch was set by this chain */
 } chn;
 enum { Q_PASS, Q_STEP };                        /* chn_c.quant: a queued jump at the end of the pass, or of the step */
 
@@ -46,7 +58,7 @@ static void chn_default(void)                   /* every slot with a take, in or
 {
     uint32_t s;
     memset(&chn_c, 0, sizeof chn_c);
-    chn_c.ver = CHAIN_VER;
+    chn_c.ver = 1;
     for (s = 0; s < TAKE_SLOTS; s++)
         if (tk.used >> s & 1u) { chn_c.slot[chn_c.n] = (uint8_t)s; chn_c.rep[chn_c.n] = 1; chn_c.n++; }
     if (!chn_c.n) { chn_c.n = 1; chn_c.rep[0] = 1; }
@@ -56,9 +68,9 @@ static void chn_default(void)                   /* every slot with a take, in or
 
 static int chn_sane(const chain_t *c)
 {
-    uint32_t i;
-    if (c->magic != CHAIN_MAGIC || c->ver != CHAIN_VER || c->n < 1u || c->n > CHAIN_MAX || c->once > 1u || c->quant > 1u) return 0;
-    for (i = 0; i < CHAIN_MAX; i++) if (c->slot[i] >= TAKE_SLOTS || c->rep[i] < 1u || c->rep[i] > 16u) return 0;
+    uint32_t i, codes = c->ver == 1u ? TAKE_SLOTS : c->ver == 2u ? CHAIN_CODES : 0u;
+    if (c->magic != CHAIN_MAGIC || !codes || c->n < 1u || c->n > CHAIN_MAX || c->once > 1u || c->quant > 1u) return 0;
+    for (i = 0; i < CHAIN_MAX; i++) if (c->slot[i] >= codes || c->rep[i] < 1u || c->rep[i] > 16u) return 0;
     return c->crc == chn_crc(c);
 }
 
@@ -75,7 +87,8 @@ static uint32_t chn_save(uint32_t b)            /* 0 kept; 4 erase failed; 5 wri
 {
     uint32_t at = CHAIN_AT + b * CHAIN_SLOT_LEN, m = CHAIN_MAGIC, i;
     for (i = chn_c.n; i < CHAIN_MAX; i++) { chn_c.slot[i] = 0; chn_c.rep[i] = 1; }
-    chn_c.ver = CHAIN_VER;
+    chn_c.ver = 1;                              /* (takes only: as 0.3 wrote it, so 0.3 reads it) */
+    for (i = 0; i < chn_c.n; i++) if (chn_c.slot[i] >= TAKE_SLOTS) chn_c.ver = CHAIN_VER;
     chn_c.crc = chn_crc(&chn_c);
     platform_poll();
     if (store_erase(at)) return 4;
@@ -89,6 +102,13 @@ static uint32_t chn_save(uint32_t b)            /* 0 kept; 4 erase failed; 5 wri
 static int chn_load(uint32_t b)                 /* 0 loaded; -1 nothing whole there */
 {
     chain_t c;
+    if (b == CHAIN_DEMO) {                      /* the demo song (its bytes are a chain frame too) */
+        memcpy(&c, DEMO_CHAIN, sizeof c);
+        if (!chn_sane(&c)) return -1;
+        chn_c = c; chn.custom = 1;
+        if (chn.cursor >= chn_c.n) chn.cursor = 0;
+        return 0;
+    }
     if (b >= CHAIN_SLOTS || store_read(CHAIN_AT + b * CHAIN_SLOT_LEN, &c, sizeof c) || !chn_sane(&c)) return -1;
     chn_c = c;
     chn.custom = 1;
@@ -97,17 +117,88 @@ static int chn_load(uint32_t b)                 /* 0 loaded; -1 nothing whole th
 }
 
 /* ---- playing */
-static int chn_enter(uint32_t i)                /* step i's take into the player, or the next one that has a take
-                                                   (each empty one buzzed); 0 none at all */
+static int chn_try(uint32_t code)               /* the slot's take (into the player) or pattern (into cpat) ready: 1;
+                                                   0 nothing whole there */
+{
+    uint32_t s = code & 7u;
+    if (code >> 3 == CK_TAKE) { if (tk_read(s, 1)) return 0; chn.kind = CK_TAKE; return 1; }
+    if (code >> 3 == CK_PAT) {
+        if (store_read(PAT_AT + s * PAT_SLOT_LEN, pat_io, PAT_BYTES) || !pat_ok(pat_io)) return 0;
+        memcpy(cpat, pat_io, PAT_BYTES);
+        chn.kind = CK_PAT;
+        return 1;
+    }
+    if (s >= DEMO_N) return 0;
+    memcpy(cpat, DEMO_PAT[s], PAT_BYTES);
+    chn.kind = CK_DEMO;
+    return 1;
+}
+
+static int chn_enter(uint32_t i)                /* step i ready to play, or the next one that has something (each empty
+                                                   one buzzed); 0 none at all */
 {
     uint32_t k;
     for (k = 0; k < chn_c.n; k++, i++) {
         if (i >= chn_c.n) { if (chn_c.once) return 0; i = 0; }
-        if (!tk_read(chn_c.slot[i], 1)) { chn.cur = (uint8_t)i; chn.pass = 0; report(RP_CHAIN_STEP, i + 1u); return 1; }
+        if (chn_try(chn_c.slot[i])) { chn.cur = (uint8_t)i; chn.pass = 0; report(RP_CHAIN_STEP, i + 1u); return 1; }
         report(RP_CHAIN_SKIP, chn_c.slot[i] + 1u);
         chirp(CH_EMPTY);
     }
     return 0;
+}
+
+static uint32_t chn_pass_end(void)              /* a pass ended: 0 the chain stops, 1 the step again, 2 a step entered */
+{
+    uint32_t i;
+    ++chn.pass;
+    if (chn.next < chn_c.n && (chn_c.quant == Q_PASS || chn.pass >= chn_c.rep[chn.cur])) {   /* a queued jump, due */
+        i = chn.next;
+        chn.next = CHAIN_MAX;
+        if (!chn_enter(i)) return 0;
+        report(RP_CHAIN_JUMP, chn.cur + 1u);
+        return 2;
+    }
+    if (chn.pass < chn_c.rep[chn.cur]) return 1;
+    i = chn.cur + 1u;                           /* this step done: the next */
+    if (i >= chn_c.n && chn_c.once) return 0;
+    return chn_enter(i >= chn_c.n ? 0 : i) ? 2u : 0u;
+}
+
+static void chn_take_go(uint32_t pass_ms)       /* the step's take, from pass_ms, with its own patch */
+{
+    tk.pass = pass_ms;
+    tk.ip = 0;
+    tk.ctx = 0;
+    { uint8_t keep = tk.params; tk.params = 1; tk_restore(); tk.params = keep; }
+    chn.demo_patch = 0;
+    if (tk.state != TS_PLAY) tk_set_state(TS_PLAY);
+    dirty = BANDS_ALL;
+}
+
+static void chn_pat_ready(void)                 /* the step's pattern (in cpat) is the one the clock plays */
+{
+    if (chn.kind == CK_DEMO && !chn.demo_patch) { demo_patch_set(); chn.demo_patch = 1; }
+    sqp = cpat;
+    sq.chain = 1;
+    sq_lanes_refresh();
+    dirty = BANDS_ALL;
+}
+
+static void chn_pat_go(uint32_t at)             /* the step's pattern from sample `at` (the take, if one played, stops) */
+{
+    if (tk.state == TS_PLAY) { tk_release(); tk.ip = 0; tk_set_state(TS_STOP); }
+    if (sq.playing && !sq.chain) sq_stop();     /* (STEP's own pattern: the chain's plays now) */
+    chn_pat_ready();
+    sq_start_at(at);
+}
+
+static void chn_pat_off(void)                   /* the chain plays no pattern now: STEP's own again, for editing */
+{
+    sq.chain = 0;
+    sqp = pat;
+    sq_auth = 0;
+    sq_lanes_refresh();
+    set_patch_live();
 }
 
 static void chain_stop(void)
@@ -115,30 +206,47 @@ static void chain_stop(void)
     if (!chain_on) return;
     chain_on = 0;
     chn.next = CHAIN_MAX;
+    if (sq.chain) { if (sq.playing) sq_stop(); chn_pat_off(); }
     tk_stop();
     report(RP_CHAIN_STATE, 0);
     dirty = BANDS_ALL;
 }
 
-static int chain_next(void)                     /* tk_run, at a take's end: 1 the next pass is set up, 0 stopped */
+static int chain_pat_end(uint32_t at)           /* sq_fire, at a chain pattern's pass end (sample `at`): 1 the patterns
+                                                   play on (cpat may be the next one now), 0 they stop here */
 {
-    uint32_t end = tk.pass + tk.len, i;
-    ++chn.pass;
-    if (chn.next < chn_c.n && (chn_c.quant == Q_PASS || chn.pass >= chn_c.rep[chn.cur])) {   /* a queued jump, due */
-        i = chn.next;
+    uint32_t k = chn_pass_end();
+    int32_t d;
+    if (k == 1u) return 1;
+    if (k == 2u && chn.kind != CK_TAKE) { chn_pat_ready(); return 1; }
+    sq_cut(at);                                 /* (the lanes end at `at`; what follows is queued after it) */
+    if (!clock_off) sq_midi(at, 0xFC, 0, 0);
+    chn_pat_off();
+    if (!k) {                                   /* ONCE, run out */
+        chain_on = 0;
         chn.next = CHAIN_MAX;
-        if (!chn_enter(i)) { chain_stop(); return 0; }
-        report(RP_CHAIN_JUMP, chn.cur + 1u);
-    } else if (chn.pass >= chn_c.rep[chn.cur]) {   /* this step done: the next */
-        i = chn.cur + 1u;
-        if (i >= chn_c.n && chn_c.once) { chain_stop(); return 0; }
-        if (!chn_enter(i >= chn_c.n ? 0u : i)) { chain_stop(); return 0; }
+        report(RP_CHAIN_STATE, 0);
+        dirty = BANDS_ALL;
+        return 0;
     }
+    d = (int32_t)(at - smp_now);                /* a take next: it starts at the ms `at` is */
+    chn_take_go(fm1_ms + (d > 0 ? ((uint32_t)d * 1000u + FS / 2u) / FS : 0u));
+    TK_LOG("%6u ms  chain step %u (slot %u) take from %u\n", fm1_ms, chn.cur + 1u, chn_c.slot[chn.cur] + 1u, tk.pass);
+    return 0;
+}
+
+static int chain_next(void)                     /* tk_run, at a take's end: 1 the next pass is set up, 0 stopped (or a
+                                                   pattern plays next) */
+{
+    uint32_t end = tk.pass + tk.len, k = chn_pass_end();
+    if (!k) { chain_stop(); return 0; }
+    if (chn.kind != CK_TAKE) { chn_pat_go(smp_now); return 0; }   /* (a pattern: from now, the take having ended) */
     tk.pass = end;                              /* (seamless: from the ms the last pass ended) */
     if (fm1_ms - tk.pass >= tk.len) tk.pass = fm1_ms;   /* (far behind, after a flash stall: from now) */
     tk.ip = 0;
     tk.ctx = 0;
     { uint8_t keep = tk.params; tk.params = 1; tk_restore(); tk.params = keep; }   /* (each take its own patch) */
+    chn.demo_patch = 0;
     dirty = BANDS_ALL;
     TK_LOG("%6u ms  chain step %u (slot %u) pass %u at %u\n", fm1_ms, chn.cur + 1u, chn_c.slot[chn.cur] + 1u, chn.pass + 1u, tk.pass);
     return 1;
@@ -154,9 +262,11 @@ static void chain_start(void)
     }
     if (!chn.custom) chn_default();
     if (tk.state == TS_PLAY) tk_stop();
+    chn.demo_patch = 0;
     if (!chn_enter(0)) { tk_say("NO TAKES TO CHAIN"); chirp(CH_EMPTY); report(RP_CHAIN_STATE, 0); return; }
     chain_on = 1;
     report(RP_CHAIN_STATE, 1);
+    if (chn.kind != CK_TAKE) { chn_pat_go(smp_now + 256u); return; }
     tk.pass = fm1_ms;
     tk.ip = 0;
     tk.ctx = 0;
@@ -207,14 +317,13 @@ static void chn_jump_now(void)                  /* SEL while playing: the queued
     uint32_t i = chn.next < chn_c.n ? chn.next : chn_natural();
     chn.next = CHAIN_MAX;
     tk_release();                               /* (the hanging notes end first) */
+    if (sq.chain && sq.playing) sq_cut(smp_now);
     if (!chn_enter(i)) { chain_stop(); return; }
     report(RP_CHAIN_JUMP, chn.cur + 1u);
-    tk.pass = fm1_ms;
-    tk.ip = 0;
-    tk.ctx = 0;
-    { uint8_t keep = tk.params; tk.params = 1; tk_restore(); tk.params = keep; }
+    if (chn.kind != CK_TAKE) { chn_pat_go(smp_now); return; }
+    if (sq.chain) chn_pat_off();
+    chn_take_go(fm1_ms);
     tk_run();
-    dirty = BANDS_ALL;
 }
 
 /* ---- editing */
@@ -247,19 +356,21 @@ static void chn_delete(void)                    /* REC (in CHAIN mode): the curs
 static void chn_save_button(void)
 {
     uint32_t b = chn.bank;
+    if (b == CHAIN_DEMO) { tk_say("DEMO SONG IS READ-ONLY: PRESETS TO 1-4"); report(RP_CHAIN_ERROR, b + 1u); chirp(CH_ERROR); return; }
     if ((chn.used >> b & 1u) && !confirmed(CF_CHAIN_SAVE, b)) {
         tk_sayn("OVERWRITE CHAIN ", b + 1u, "? SAVE AGAIN", 3000u); report(RP_CHAIN_ASK_SAVE, b + 1u); return;
     }
     if (chn_save(b)) { tk_say("SAVE FAILED"); report(RP_CHAIN_ERROR, b + 1u); chirp(CH_ERROR); }
     else { tk_sayn("CHAIN ", b + 1u, " SAVED", 0); report(RP_CHAIN_SAVED, b + 1u); chirp(CH_SAVED); }
 }
-static void chn_bank(int32_t d)                 /* PRESETS on CHAIN: the chain slot, loaded at once */
+static void chn_bank(int32_t d)                 /* PRESETS on CHAIN: the chain slot (1..4, then DEMO), loaded at once */
 {
-    uint32_t b = (chn.bank + (d > 0 ? 1u : CHAIN_SLOTS - 1u)) % CHAIN_SLOTS;
+    uint32_t b = (chn.bank + (d > 0 ? 1u : CHAIN_SLOTS)) % (CHAIN_SLOTS + 1u);
     chn.bank = (uint8_t)b;
     cfm.what = CF_NONE;
     if (chain_on) chain_stop();
-    if (!chn_load(b)) { tk_sayn("CHAIN ", b + 1u, " LOADED", 0); report(RP_CHAIN_LOADED, b + 1u); chirp(CH_LOADED); }
+    if (b == CHAIN_DEMO && !chn_load(b)) { tk_say("DEMO SONG: PLAY"); report(RP_CHAIN_LOADED, b + 1u); chirp(CH_LOADED); }
+    else if (!chn_load(b)) { tk_sayn("CHAIN ", b + 1u, " LOADED", 0); report(RP_CHAIN_LOADED, b + 1u); chirp(CH_LOADED); }
     else if (chn.used >> b & 1u) { chn_default(); tk_sayn("CHAIN ", b + 1u, " DAMAGED", 0); report(RP_CHAIN_ERROR, b + 1u); chirp(CH_ERROR); }
     else { chn_default(); tk_sayn("CHAIN ", b + 1u, " EMPTY: ALL TAKES", 0); report(RP_CHAIN_EMPTY, b + 1u); chirp(CH_EMPTY); }
 }
@@ -290,9 +401,13 @@ static void chn_knob_set(uint32_t k, int32_t v)
     case 0: chn.cursor = (uint8_t)((uint32_t)v > chn_c.n ? chn_c.n - 1u : (uint32_t)v - 1u); dirty = BANDS_ALL; return;
     case 1: chn_c.slot[chn.cursor] = (uint8_t)(v - 1); break;
     case 2: chn_c.rep[chn.cursor] = (uint8_t)v; break;
-    default:                                    /* new steps: the slot after the last step's, once */
+    default:                                    /* new steps: the slot after the last step's (of its kind), once */
         if (chain_on && (uint32_t)v <= chn.cur) return;
-        for (i = chn_c.n; i < (uint32_t)v; i++) { chn_c.slot[i] = (uint8_t)((chn_c.slot[i - 1u] + 1u) % TAKE_SLOTS); chn_c.rep[i] = 1; }
+        for (i = chn_c.n; i < (uint32_t)v; i++) {
+            uint32_t c = chn_c.slot[i - 1u];
+            chn_c.slot[i] = (uint8_t)((c & ~7u) | ((c + 1u) & 7u));
+            chn_c.rep[i] = 1;
+        }
         chn_c.n = (uint8_t)v;
         if (chn.cursor >= chn_c.n) chn.cursor = (uint8_t)(chn_c.n - 1u);
         break;
@@ -314,7 +429,8 @@ static void draw_chain(void)                    /* the chain's slot, state, wher
 {
     char s[32], *p;
     uint32_t i;
-    p = put_int(put_str(s, "CHAIN "), (int32_t)chn.bank + 1, 0);
+    if (chn.bank == CHAIN_DEMO) put_str(s, "DEMO SONG");
+    else put_int(put_str(s, "CHAIN "), (int32_t)chn.bank + 1, 0);
     cv_text(6, 26, &FONT_L, s, G_PALE);
     if (chain_on && chn.next < chn_c.n) {       /* the step queued live, big */
         put_int(put_str(s, "NEXT "), (int32_t)chn.next + 1, 0);
@@ -323,25 +439,29 @@ static void draw_chain(void)                    /* the chain's slot, state, wher
         p = put_str(s, chn_c.once ? "ONCE " : "LOOP ");
         put_str(p, chn_c.quant ? "AT STEP" : "AT PASS");
         text_r(234, 26, s, G_MID);
-        text_r(234, 42, chn.custom ? (chn.used >> chn.bank & 1u ? "SAVED" : "EDITED") : "ALL TAKES", G_DIM);
+        text_r(234, 42, chn.bank == CHAIN_DEMO ? "READ-ONLY" : chn.custom ? (chn.used >> chn.bank & 1u ? "SAVED" : "EDITED") : "ALL TAKES", G_DIM);
     }
     if (chain_on) {
+        uint32_t c = chn_c.slot[chn.cur];
         p = put_int(put_str(s, "STEP "), (int32_t)chn.cur + 1, 0);
-        p = put_int(put_str(p, " TAKE "), (int32_t)chn_c.slot[chn.cur] + 1, 0);
+        *p++ = ' '; *p++ = "TPD"[c >> 3]; p = put_int(p, (int32_t)(c & 7u) + 1, 0);
         p = put_int(put_str(p, " PASS "), (int32_t)chn.pass + 1, 0);
         p = put_int(put_str(p, "/"), chn_c.rep[chn.cur], 0);
         p = put_str(p, " ");
-        put_secs(p, fm1_ms - tk.pass < tk.len ? fm1_ms - tk.pass : tk.len);
+        if (c >> 3 == CK_TAKE) put_secs(p, fm1_ms - tk.pass < tk.len ? fm1_ms - tk.pass : tk.len);
+        else put_int(put_str(p, "S"), (int32_t)sq.head + 1, 0);
         cv_text(6, 62, &FONT_S, s, G_LITE);
     } else cv_text(6, 62, &FONT_S, "PLAY: START  SEL ADD  REC DEL", G_DIM);
-    for (i = 0; i < CHAIN_MAX; i++) {           /* the steps: take slot, xN; framed = the cursor, bright = playing */
+    for (i = 0; i < CHAIN_MAX; i++) {           /* the steps: T1 / P1 / D1, a bar for the repeats; framed = the cursor,
+                                                   bright = playing, dim = nothing there */
         int32_t x = 6 + 29 * (int32_t)(i % 8u), y = 84 + 30 * (int32_t)(i / 8u);
-        uint16_t bg = i >= chn_c.n ? G_BG : chain_on && i == chn.cur ? G_LITE : (tk.used >> chn_c.slot[i] & 1u) ? G_BOX : G_SEL;
+        uint32_t c = chn_c.slot[i], has = c >> 3 == CK_TAKE ? tk.used >> c & 1u : c >> 3 == CK_PAT ? sq.used >> (c & 7u) & 1u : 1u;
+        uint16_t bg = i >= chn_c.n ? G_BG : chain_on && i == chn.cur ? G_LITE : has ? G_BOX : G_SEL;
         if (i >= chn_c.n) continue;
         if (i == chn.cursor) cv_rect(x - 2, y - 2, 30, 28, G_PALE);
         cv_rect(x, y, 26, 24, bg);
-        p = put_int(s, chn_c.slot[i] + 1, 0);
-        if (chn_c.rep[i] > 1u) { *p++ = 'x'; put_int(p, chn_c.rep[i], 0); }
-        text_c(x, 26, y + 4, s, chain_on && i == chn.cur ? G_BG : (tk.used >> chn_c.slot[i] & 1u) ? G_PALE : G_DIM);
+        s[0] = "TPD"[c >> 3]; put_int(s + 1, (int32_t)(c & 7u) + 1, 0);
+        text_c(x, 26, y + 2, s, chain_on && i == chn.cur ? G_BG : has ? G_PALE : G_DIM);
+        if (chn_c.rep[i] > 1u) cv_rect(x + 1, y + 20, 1 + (int32_t)(chn_c.rep[i] * 24u / 16u), 2, chain_on && i == chn.cur ? G_BG : G_MID);
     }
 }

@@ -133,12 +133,15 @@ export class Sequencer {
     this.playing = false;
     this.step = 0; this.gridAt = 0; this.gridRem = 0;
     this.snd = [-1, -1, -1, -1]; this.prev = [-1, -1, -1, -1];
+    this.fired = false;   // a step of this run has played (so step 0 again is a new pass)
+    this.onPass = null;   // (at) => bool: a chain (js/engine.js): at each pass's end, may set the next pattern;
+                          // false stops here (the notes end at `at`)
   }
 
   setPattern(b) { this.pat = b; }
 
   start(at) {
-    this.playing = true; this.step = 0; this.gridAt = at; this.gridRem = 0;
+    this.playing = true; this.step = 0; this.gridAt = at; this.gridRem = 0; this.fired = false;
     this.snd = [-1, -1, -1, -1]; this.prev = [-1, -1, -1, -1];
   }
 
@@ -158,9 +161,18 @@ export class Sequencer {
     return this.gridAt + (this.step & 1 ? Math.floor((per * (patSwing(this.pat) - 50)) / 50) : 0);
   }
 
-  /** Play the next step: {step, at, actions}. */
+  /** Play the next step: {step, at, actions}. At a pass's end onPass may change the pattern (its tempo counts
+   *  from this very sample: the grid's remainder is kept only when the tempo stays) or stop: {step: -1, at, the
+   *  notes' 'off' actions}. */
   fire() {
-    const at = this.nextAt(), s = this.step, b = this.pat, bpm = patTempo(b), acts = [];
+    const at = this.nextAt();
+    if (this.step === 0 && this.fired && this.onPass) {
+      const bpm0 = patTempo(this.pat);
+      if (this.onPass(at) === false) return { step: -1, at, actions: this.stop() };
+      if (patTempo(this.pat) !== bpm0) this.gridRem = 0;
+    }
+    this.fired = true;
+    const s = this.step, b = this.pat, bpm = patTempo(b), acts = [];
     for (let l = 0; l < PAT_LANES; l++) {
       const st = getStep(b, l, s), old = this.snd[l];
       const vel = st.accent ? 127 : st.vel;

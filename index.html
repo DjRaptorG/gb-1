@@ -88,6 +88,7 @@
         <div class="seg big-seg" id="seqMode" role="group" aria-label="Sequencer mode">
           <button data-v="record" class="on">RECORD</button><button data-v="chain">CHAIN</button><button data-v="step">STEP</button>
         </div>
+        <button class="pill ab" id="demoSong" title="Korobeiniki, arranged for GB-1: the demo chain, played (again: stop)">&#9654; DEMO SONG</button>
       </div>
 
       <div class="seq-pane" id="paneRecord">
@@ -121,7 +122,7 @@
 
       <div class="seq-pane" id="paneChain" hidden>
         <div class="slot-big"><span>CHAIN</span><b id="chainBankBig">1</b>
-          <select id="chainBank" aria-label="Chain slot"><option>1</option><option>2</option><option>3</option><option>4</option></select>
+          <select id="chainBank" aria-label="Chain slot"><option>1</option><option>2</option><option>3</option><option>4</option><option value="DEMO">DEMO</option></select>
           <button class="pill" id="chainLoad">LOAD</button>
           <button class="pill" id="chainSave">SAVE</button>
         </div>
@@ -136,14 +137,20 @@
           </div>
         </div>
         <p class="rec-status chain-status" id="chainStatus" aria-live="polite">STOPPED</p>
+        <div class="chain-follow" id="chainFollow" hidden>
+          <div class="row wrap"><span class="follow-name" id="followName"></span>
+            <button class="pill" id="followCopy" title="Copy this demo pattern into the pattern slot chosen under STEP (TO SLOT)">COPY TO MY SLOT</button></div>
+          <div class="grid follow" id="chainGrid" aria-label="The pattern playing"></div>
+        </div>
         <ol class="chain-list" id="chainList"></ol>
         <div class="row wrap">
           <button class="pill" id="chainAdd">ADD STEP</button>
           <button class="pill" id="chainDefault" title="Every kept take, in order, once each">ALL TAKES IN ORDER</button>
         </div>
-        <p class="hint">A chain plays your saved takes in a row: each step is a take slot and how many times it plays.
-          While it plays, NEXT on a step queues it (live; the chain itself does not change); it jumps at the end of the
-          pass, or of the step, or at once with JUMP NOW.</p>
+        <p class="hint">A chain plays your saved takes and patterns in a row: each step is a slot (T1-T8 takes, P1-P8
+          patterns, D1-D8 the demo song's) and how many times it plays (a pattern's pass is its whole length). While
+          it plays, NEXT on a step queues it (live; the chain itself does not change); it jumps at the end of the
+          pass, or of the step, or at once with JUMP NOW. DEMO is the built-in song: read-only.</p>
       </div>
 
       <div class="seq-pane" id="paneStep" hidden>
@@ -174,6 +181,11 @@
           <button class="pill" id="patSave">SAVE</button>
           <button class="pill" id="patExport">EXPORT</button>
           <label class="pill file">IMPORT<input type="file" id="patImport" accept=".json,application/json" hidden></label>
+        </div>
+        <div class="row wrap">
+          <label class="mini">COPY DEMO <select id="demoFrom"></select></label>
+          <label class="mini">TO SLOT <select id="demoTo"></select></label>
+          <button class="pill" id="demoCopy" title="Copy a demo pattern into your slot (over a kept one: press twice)">COPY DEMO TO SLOT</button>
         </div>
         <p class="hint">Four lanes, the Game Boy's four channels. AUTHENTIC: lane n plays channel n with the patch's settings.
           POLY: lanes 1 to 3 play the patch you pick for each, lane 4 is drums (C kick, D snare, F# hat, A tom). Click a

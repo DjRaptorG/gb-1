@@ -16,10 +16,14 @@ export const GB1_PRODUCT = 'FM-1_935';
 // The packages, fetched from the page's own origin and checked against these hashes before anything is sent.
 export const PACKAGES = {
   gb1: {                                        // the latest release
+    name: 'GB-1 0.3.1', version: '0.3.1', product: GB1_PRODUCT, file: 'firmware/releases/gb1-0.3.1.fwsc', size: 610131,
+    sha256: 'a99faef9c94e586f6ae4bd182ba658b9f916e39d747789b420af027881984633',
+  },
+  gb1prev: {                                    // the one before it, kept installable
     name: 'GB-1 0.3', version: '0.3', product: GB1_PRODUCT, file: 'firmware/releases/gb1-0.3.fwsc', size: 610131,
     sha256: 'b3ba802d98feb2969508f4caf20d231bdcfb04edea59eb96b4f24d6f8e9e0d8c',
   },
-  gb1prev: {                                    // the one before it, kept installable
+  gb1prev2: {                                   // and the one before that (its recorder tried on hardware)
     name: 'GB-1 0.2', version: '0.2', product: GB1_PRODUCT, file: 'firmware/releases/gb1-0.2.fwsc', size: 610131,
     sha256: 'd45fe0e4e8ba0852d7f45bbab22d5d60b0d63db8dab9ee225fa7814222b4a6c8',
   },

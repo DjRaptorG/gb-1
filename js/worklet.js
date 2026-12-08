@@ -10,6 +10,7 @@ class GB1Processor extends AudioWorkletProcessor {
     this.sinceViz = 0;
     this.port.onmessage = (e) => this.onMessage(e.data);
     this.synth.onStep = (step) => this.port.postMessage({ type: 'seqStep', step });
+    this.synth.onChain = (m) => this.port.postMessage({ type: 'chain', m });
   }
 
   onMessage(m) {
@@ -30,6 +31,10 @@ class GB1Processor extends AudioWorkletProcessor {
       case 'chirpOn': s.chirpOn = !!m.on; break;
       case 'pattern': s.setPattern(Uint8Array.from(m.bytes)); break;
       case 'lanePatches': s.setLanePatches(m.lanes, m.drums); break;
+      case 'chainPlay': s.chainPlay({ ...m.cfg, res: m.cfg.res.map((r) => (r.bytes ? { ...r, bytes: Uint8Array.from(r.bytes) } : r)) }); break;
+      case 'chainQueue': s.chainQueue(m.next); break;
+      case 'chainJump': s.chainJump(); break;
+      case 'chainHalt': s.chainHalt(); break;
       case 'seqPlay': if (m.on) s.seqStart(); else s.seqStop(); this.port.postMessage({ type: 'seqState', playing: s.seq.playing }); break;
       default: break;
     }

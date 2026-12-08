@@ -10,6 +10,7 @@
 
 import { APU, REG, MASTER_CLOCK, NOISE_DIVISORS, periodForNote } from './apu.js';
 import { Sequencer, DRUM_OF } from './sequencer.js';
+import { ChainCursor, RP } from './chain.js';
 import { CHIRPS } from './chirps.js';
 
 export const FRAME_CYCLES = 65536;
@@ -399,6 +400,11 @@ export class GBSynth {
     this.drums = [null, null, null, null];   // POLY lane 4: KICK SNARE NOISE HAT TOM
     this.laneVoice = [-1, -1, -1, -1];
     this.onStep = null;           // (step) => void, as each step plays
+    // a chain's patterns (js/chain.js ChainPlayer is the page's half): played here, so each boundary is exact
+    this.cc = null;               // the ChainCursor while a chain's pattern plays
+    this.chainRes = null;         // its steps resolved: {kind: 'pat', bytes, lanes, patch} | {kind: 'take'} | {kind: 'empty'}
+    this.chainPatch = null;       // the demo patch a step set (set again only when it changes)
+    this.onChain = null;          // (msg) => void: {type: 'report'|'chirp'|'pos'|'take'|'end'|'patch', ...}
     // the confirmation chirps (js/chirps.js): an APU of their own, CH1 only, at half the voices' level
     this.chirpOn = true; this.chirpApu = null; this.chirpQ = []; this.chirpLeft = 0; this.chirpIdle = 0;
     this.setMode(opts.mode || 'authentic', opts.voices || 6);
@@ -548,8 +554,64 @@ export class GBSynth {
   _seqFire() {
     const r = this.seq.fire();
     for (const a of r.actions) this.laneAction(a);
+    if (r.step < 0) { this._seqIdle(); return; }   // (a chain's patterns stopped at this pass's end)
     if (this.onStep) this.onStep(r.step, r.at);
   }
+  _seqIdle() { this.seqAuth = false; for (const v of this.voices) if (!v.gate) v.applyPatchStatic(); }
+
+  // ---------------------------------------------------------------- a chain's patterns (README "CHAIN mode")
+  _chainOut(m) { if (this.onChain) this.onChain(m); }
+  _chainLoad(i) {                               // step i's pattern into the sequencer (at a pass's end: seamless)
+    const r = this.chainRes[i];
+    this.seq.setPattern(r.bytes);
+    this.lanePatches = [0, 1, 2].map((l) => (r.lanes && r.lanes[l] ? normalizePatch(r.lanes[l]) : null));
+    const key = r.patch ? JSON.stringify(r.patch) : null;   // (by content: the steps' copies come from the page)
+    if (key && key !== this.chainPatch) { this.setPatch(r.patch); this._chainOut({ type: 'patch', patch: r.patch }); }
+    this.chainPatch = key;
+  }
+  _chainDone() { this.seq.onPass = null; this.cc = null; this.chainPatch = null; }
+  /** Play a chain from its step cfg.cur, a pattern, now: cfg = {chain, res, cur, next} (js/chain.js resolve()). */
+  chainPlay(cfg) {
+    if (this.seq.playing) { for (const a of this.seq.stop()) this.laneAction(a); }
+    const res = cfg.res;
+    this.cc = new ChainCursor(cfg.chain, (i) => !!res[i] && res[i].kind !== 'empty', {
+      report: (code, v) => this._chainOut({ type: 'report', code, v }),
+      chirp: (name) => this._chainOut({ type: 'chirp', name }),
+    });
+    this.cc.cur = cfg.cur; this.cc.pass = 0; this.cc.next = cfg.next >= 0 ? cfg.next : -1;
+    this.chainRes = res; this.chainPatch = null;
+    this._chainLoad(cfg.cur);
+    this.seq.onPass = (at) => this._chainPass(at);
+    this.seqStart();
+  }
+  _chainPass() {                                // the sequencer, at a pass's end: true = it plays on (maybe a new pattern)
+    const cc = this.cc, k = cc.passEnd();
+    this._chainOut({ type: 'pos', cur: cc.cur, pass: cc.pass, next: cc.next });
+    if (!k) { this._chainDone(); this._chainOut({ type: 'end' }); return false; }
+    if (k === 1) return true;
+    if (this.chainRes[cc.cur].kind === 'pat') { this._chainLoad(cc.cur); return true; }
+    const i = cc.cur;
+    this._chainDone();
+    this._chainOut({ type: 'take', i });
+    return false;
+  }
+  chainQueue(next) { if (this.cc) this.cc.next = next; }
+  /** The queued step (else the next) now: the hanging notes end first. */
+  chainJump() {
+    const cc = this.cc;
+    if (!cc) return;
+    const i = cc.next >= 0 ? cc.next : cc.natural();
+    cc.next = -1;
+    for (const a of this.seq.stop()) this.laneAction(a);
+    if (!cc.enter(i)) { this._chainDone(); this._seqIdle(); this._chainOut({ type: 'end' }); return; }
+    this._chainOut({ type: 'report', code: RP.CHAIN_JUMP, v: cc.cur + 1 });
+    if (this.chainRes[cc.cur].kind === 'pat') { this._chainLoad(cc.cur); this.seqAuth = false; this.seqStart(); return; }
+    const t = cc.cur;
+    this._chainDone(); this._seqIdle();
+    this._chainOut({ type: 'take', i: t });
+  }
+  chainHalt() { if (!this.cc) return; this._chainDone(); this.seqStop(); }
+  chainPlaying() { return !!this.cc; }
 
   setSustain(on) {
     this.sustain = !!on;

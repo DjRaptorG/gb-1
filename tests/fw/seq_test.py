@@ -10,6 +10,9 @@
           for a new take, the mode switches
   STEP    step times to the sample at several tempos with swing, no drift over a long run, rest and tie, length
           and pages, the lanes in AUTHENTIC and POLY, MIDI out per lane and clock, save / load / damaged
+  SONG    (0.3.1) the demo chain to the sample, demo patterns read-only and copied to a slot (asking first), the DEMO
+          chain read-only, pattern to pattern with a tempo change exact to the sample for a minute, takes and
+          patterns in one chain (saved as version 2, back after a reboot)
   tests/fw/seq_test.py"""
 import os
 import re
@@ -324,11 +327,102 @@ def step_tests():
           "PATTERN 3 DAMAGED" in [x for _, x in says(out)], says(out))
 
 
+def song_tests():
+    print("SONG")
+    times = lambda out: [(int(st), int(a)) for st, a in re.findall(r"step (\d+) at smp (\d+)", out)]
+    # the demo song: CHAIN page, PRESETS back once = DEMO, PLAY. D1..D8 back to back at 150 BPM (4410 samples a step)
+    out = run(["100 btn 11", "150 btn 11", "200 enc 6 -1", "300 btn 12"], "demo", 53500)
+    st = times(out)
+    t0 = st[0][1] if st else 0
+    check("PRESETS past chain 4: DEMO SONG (loaded, 10 5)", (200, "DEMO SONG: PLAY") in says(out) and (200, 0x10, 5) in reports(out), says(out))
+    check("the demo chain: 8 patterns x 64 steps, each step at start + k x 4410 exactly, then it stops (ONCE)",
+          len(st) == 512 and all(a == t0 + k * 4410 and s_ == k % 64 for k, (s_, a) in enumerate(st)), (len(st), st[:2], st[-1:]))
+    r = reports(out)
+    begins = [t for t, c, v in r if c == 0x0D]
+    check("0D 1..8 as each demo pattern begins; 0C 0 at the end", [v for t, c, v in r if c == 0x0D] == list(range(1, 9)) and
+          any(c == 0x0C and v == 0 for t, c, v in r if t > 50000), r)
+    check("lane 1 to 4 notes go out on MIDI channels 1 to 4 (all four lanes play)",
+          all(notes(out, 0, 60000, ch=c) for c in range(4)), [len(notes(out, 0, 60000, ch=c)) for c in range(4)])
+
+    # demo patterns in STEP: K4 past 8 = D1..D8, SEL loads, SAVE refuses there; K4 to a slot, SAVE copies (asks over a kept one)
+    pat = ["100 btn 11", "150 btn 11", "200 btn 11", "250 btn 11"]     # TAKE, CHAIN, STEP, PATTERN
+    out = run(pat + ["300 enc 5 8", "350 btn 3",                         # K4: D1, SEL: loaded
+                     "400 btn 9",                                         # SAVE on D1: read-only
+                     "500 enc 5 -4", "550 btn 9",                         # K4: slot 5 (empty), SAVE: copied
+                     "4000 enc 5 6", "4050 btn 3",                        # K4: D3, SEL
+                     "4100 enc 5 -6", "4150 btn 9", "4300 btn 9",         # K4: 5 (kept): asks, SAVE again: copied
+                     "4400 midi 0xBF 76 0",                               # reboot
+                     "4450 enc 5 4", "4500 btn 3"], "democopy", 5000)     # K4: 5, SEL: slot 5 back
+    tx = [x for _, x in says(out)]
+    d1 = re.search(r"pattern loaded from demo D1: 64 steps, 150 BPM, crc ([0-9A-F]{8})", out)
+    d3 = re.search(r"pattern loaded from demo D3: 64 steps, 150 BPM, crc ([0-9A-F]{8})", out)
+    check("K4 9 = D1: SEL loads the demo pattern (64 steps, 150 BPM, its CRC whole)", d1 is not None and "DEMO D1 LOADED (READ-ONLY)" in tx, tx)
+    check("SAVE on a demo slot is refused (24 9, error), nothing written", "DEMO D1 READ-ONLY: SAVE ON 1-8" in tx and
+          (400, 0x24, 9) in reports(out) and not re.search(r"^\s*4\d\d ms  pattern saved", out, re.M), tx)
+    check("COPY DEMO TO SLOT: K4 to 5 (empty), SAVE: D1 COPIED TO PATTERN 5", "D1 COPIED TO PATTERN 5" in tx and
+          re.search(r"pattern saved to slot 5", out) is not None, tx)
+    check("... over a kept pattern it asks first (23 5), the second SAVE copies D3", "OVERWRITE PATTERN 5? SAVE AGAIN" in tx and
+          (4150, 0x23, 5) in reports(out) and "D3 COPIED TO PATTERN 5" in tx, tx)
+    back = re.search(r"4500 ms  pattern loaded from slot 5: 64 steps, 150 BPM, crc ([0-9A-F]{8})", out)
+    check("... after a reboot slot 5 holds D3 byte for byte (the same CRC), an editable pattern of your own",
+          back is not None and d3 is not None and back.group(1) == d3.group(1), (back and back.group(1), d3 and d3.group(1)))
+
+    # the DEMO chain is read-only
+    out = run(["100 btn 11", "150 btn 11", "200 enc 6 -1", "300 btn 9"], "demoro", 600)
+    check("SAVE on DEMO SONG is refused (13 5)", (300, 0x13, 5) in reports(out) and
+          any(x.startswith("DEMO SONG IS READ-ONLY") for _, x in says(out)), says(out))
+
+    # pattern to pattern, exact to the sample, a new tempo from the boundary: P1 (16 steps, 120) x2, P2 (12, 97 BPM)
+    mk = ["100 btn 11", "150 btn 11", "200 btn 11", "250 btn 11",           # PATTERN page
+          "300 btn 9",                                                      # P1: new, 16 steps, 120 BPM: SAVE slot 1
+          "400 enc 2 -23", "450 enc 4 -4", "500 enc 3 10", "550 enc 5 1", "600 btn 9",   # 97 BPM, 12 steps, swing 60: slot 2
+          "700 btn 11", "750 btn 11",                                       # TAKE, CHAIN (default: T1, no takes)
+          "800 enc 3 8", "850 enc 4 1", "900 enc 5 1"]                      # step 1: P1 x2; length 2: step 2 = P2
+    out = run(mk + ["1000 btn 12", "61000 btn 12"], "patchain", 61500)
+    st = times(out)
+    num = FS * 15
+    want, base, k, bpm, plan = [], st[0][1] if st else 0, 0, 120, [(16, 120, 50), (16, 120, 50), (12, 97, 60)]
+    i = 0
+    while len(want) < len(st):
+        ln, t, sw = plan[i % 3]
+        if t != bpm:
+            base += k * num // bpm; k = 0; bpm = t
+        off = (num // t) * (sw - 50) // 50
+        for j in range(ln):
+            want.append((j, base + k * num // t + (off if j & 1 else 0))); k += 1
+        i += 1
+    check(f"P1 x2 (120 BPM) then P2 (97 BPM, swing 60), looping for a minute: {len(st)} steps, each at the planned sample "
+          "(the grid kept across same-tempo passes, a new one from each tempo change: no gap, no drift)",
+          len(st) > 400 and st == want[:len(st)], next(((x, a, b) for x, (a, b) in enumerate(zip(st, want)) if a != b), len(st)))
+
+    # takes and patterns in one chain: T1, P1, T2 (patterns from the chain page's K2: T1..T8, P1..P8, D1..D8)
+    mix = TAKES + ["3300 btn 11", "3350 btn 11", "3400 btn 13", f"3450 keys {KEY(19)}", "3460 keys 0", "3500 btn 13",   # STEP: C5 at step 1
+                   "3550 btn 11", "3600 btn 9",                                   # PATTERN: SAVE slot 1
+                   "3650 btn 11", "3700 btn 11",                                  # TAKE, CHAIN (T1, T2)
+                   "3750 enc 5 1", "3800 enc 2 1", "3850 enc 3 7", "3900 enc 2 1", "3950 enc 3 -1",   # T1, P1, T2
+                   "3980 btn 9",                                                  # SAVE chain 1 (version 2)
+                   "4000 midi 0xBF 76 0",                                         # reboot: chain 1 back
+                   "4100 btn 12", "12000 btn 12"]
+    out = run(mix, "mixed", 12500)
+    on = [n for n in notes(out, 4100, 12000) if n[1]]
+    st = times(out)
+    p0 = st[0][1] if st else 0
+    p_end_ms = (p0 + 16 * num // 120) * 1000 // FS
+    check("the chain with a pattern is kept (0F 1) and comes back after a reboot", (3980, 0x0F, 1) in reports(out) or (3981, 0x0F, 1) in reports(out), reports(out))
+    check("T1 (C4) at 4100; P1 (C5 at its step 1) from the ms T1 ended (5100); T2 (E4) from P1's end (within a buffer)",
+          on[:3] and on[0] == (4100, True, 60) and on[1][2] == 72 and 5100 <= on[1][0] <= 5112 and
+          abs(p0 - 5100 * FS // 1000) <= 512 and on[2][2] == 64 and abs(on[2][0] - p_end_ms) <= 7, (on[:4], p0, p_end_ms))
+    check("... then round again: T1 at T2's end (+500 ms)", len(on) > 3 and on[3][2] == 60 and on[3][0] == on[2][0] + 500, on[:5])
+    r = reports(out)
+    check("reports: 0D 2 as P1 begins, 0D 3 as T2 begins", any(c == 0x0D and v == 2 for t, c, v in r) and any(c == 0x0D and v == 3 for t, c, v in r), r)
+
+
 def main():
     build()
     chain_tests()
     take_ux_tests()
     step_tests()
+    song_tests()
     print(f"\n{'FAILED' if failed else 'all passed'}")
     return 1 if failed else 0
 

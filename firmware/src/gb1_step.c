@@ -27,7 +27,13 @@
  *
  * A pattern is PAT_BYTES, the same in the page (README.md "Pattern frame"). Flash: 8 slots of 4 KiB at PAT_AT,
  * the steps written before the header, so a save cut short reads as an empty slot; one whose CRC is wrong is never
- * loaded. */
+ * loaded. Past them, on K4, the demo song's 8 patterns (D1..D8, gb1_demo.h, in flash as const): SEL loads one to
+ * look at, play and edit (and sets the demo patch), SAVE never writes a demo slot; turn K4 to a slot of your own and
+ * SAVE copies it there (COPY DEMO TO SLOT, asking first over a kept pattern).
+ *
+ * A chain (gb1_chain.c) plays patterns through the same clock: sqp points at its own copy (cpat), so the pattern
+ * being edited stays, and at each pass's end (step 0 again) chain_pat_end() picks what follows: the same pattern,
+ * the next one from that very sample (its tempo from there on), or a take. */
 
 #define PAT_BYTES 528u
 #define PAT_STEPS 64u
@@ -41,14 +47,19 @@
 #define SQ_AHEAD 512u                           /* queued this early: two audio buffers */
 enum { SEQ_RECORD, SEQ_STEP, SEQ_CHAIN };
 
-static uint8_t pat[PAT_BYTES];                  /* the pattern being played and edited */
+static uint8_t pat[PAT_BYTES];                  /* the pattern being edited (and played in STEP mode) */
 static uint8_t pat_io[PAT_BYTES];
+static uint8_t cpat[PAT_BYTES];                 /* a chain's pattern playing (gb1_chain.c) */
+static uint8_t *sqp = pat;                      /* the pattern the clock plays: pat, or cpat while a chain plays one */
+#include "gb1_demo.h"                         /* the demo song: DEMO_PAT, DEMO_CHAIN, DEMO_PATCH */
+#define PAT_DEMO PAT_SLOTS                      /* sq.slot 8..15: D1..D8, read-only */
 static gbp_t lanep[3], drum[4];
 static struct { uint32_t at; uint8_t st, d1, d2, pad; } sq_out[64];   /* MIDI out, sent at its sample */
 static uint32_t sq_ow, sq_or;
 static struct {
     uint32_t grid_at, grid_rem, clk_at, clk_rem, head_at;
     uint8_t mode, playing, entry, lane, cursor, slot, step, head, head_next, head_due, used, last_note;
+    uint8_t chain, fired, from_demo;            /* a chain plays sqp; a step of this run played; pat is demo n (1..8) */
     int16_t snd[PAT_LANES];                     /* the note each lane sounds, -1: none */
     int16_t prev[PAT_LANES];                    /* its last note (portamento glides from it) */
     uint8_t vox[PAT_LANES];                     /* POLY: the voice it plays on */
@@ -59,6 +70,9 @@ static uint8_t *sq_cell(uint32_t l, uint32_t s) { return pat + 16u + (l * PAT_ST
 static uint32_t pat_len(void) { return pat[5]; }
 static uint32_t pat_bpm(void) { return pat[6] | (uint32_t)pat[7] << 8; }
 static uint32_t pat_swing(void) { return pat[8]; }
+static const uint8_t *sqp_cell(uint32_t l, uint32_t s) { return sqp + 16u + (l * PAT_STEPS + s) * 2u; }
+static uint32_t sqp_len(void) { return sqp[5]; }
+static uint32_t sqp_bpm(void) { return sqp[6] | (uint32_t)sqp[7] << 8; }
 
 static uint32_t crc_feed(uint32_t c, const uint8_t *b, uint32_t n)
 {
@@ -102,12 +116,12 @@ static void pat_new(uint8_t *p)                 /* 16 steps of rests, 120 BPM, s
 static void sq_lanes_refresh(void)              /* POLY: the lanes' patches from the library */
 {
     uint32_t l;
-    for (l = 0; l < 3u; l++) if (slot_used(pat[9 + l])) unpack(&lanep[l], lib[pat[9 + l]]);
+    for (l = 0; l < 3u; l++) if (slot_used(sqp[9 + l])) unpack(&lanep[l], lib[sqp[9 + l]]);
 }
 static const gbp_t *lane_patch(uint32_t l, uint32_t note)
 {
     if (l == 3u) return &drum[DRUM_OF[note % 12u]];
-    return slot_used(pat[9 + l]) ? &lanep[l] : &cur;
+    return slot_used(sqp[9 + l]) ? &lanep[l] : &cur;
 }
 
 /* ---- the lanes */
@@ -170,16 +184,25 @@ static void lane_on(uint32_t l, uint32_t note, uint32_t vel, int legato)
 
 static uint32_t sq_step_at(uint32_t s)          /* step s of this beat pair: the grid, plus the swing on the off-beat */
 {
-    uint32_t per = SQ_NUM / pat_bpm();
-    return sq.grid_at + ((s & 1u) ? per * (pat_swing() - 50u) / 50u : 0u);
+    uint32_t per = SQ_NUM / sqp_bpm();
+    return sq.grid_at + ((s & 1u) ? per * (sqp[8] - 50u) / 50u : 0u);
 }
 
+static int chain_pat_end(uint32_t at);          /* gb1_chain.c: a chain's pattern pass ends at `at`: 1 play on (sqp may be
+                                                   a new pattern), 0 the patterns stop here (sq stopped at `at`) */
 static void sq_fire(uint32_t at)                /* the step under the playhead, due at sample `at` */
 {
-    uint32_t s = sq.step, l, bpm = pat_bpm();
+    uint32_t s, l, bpm;
+    if (sq.step == 0u && sq.fired && sq.chain) {   /* a chain's pass ends here: the next pattern, seamless */
+        uint32_t b0 = sqp_bpm();
+        if (!chain_pat_end(at)) return;
+        if (sqp_bpm() != b0) sq.grid_rem = 0;   /* (a new tempo counts from this sample; the same one keeps its grid) */
+    }
+    sq.fired = 1;
+    s = sq.step; bpm = sqp_bpm();
     q_at(at);
     for (l = 0; l < PAT_LANES; l++) {
-        const uint8_t *b = sq_cell(l, s);
+        const uint8_t *b = sqp_cell(l, s);
         uint32_t note = b[0] & 0x7Fu, vel = b[1] & 0x7Fu, tie = b[0] >> 7;
         if (!vel) lane_off(l, at, 1);           /* a rest */
         else if (tie && sq.snd[l] >= 0) {       /* a tie: the note goes on; to another note, without a new attack */
@@ -200,19 +223,20 @@ static void sq_fire(uint32_t at)                /* the step under the playhead, 
     sq.grid_at += SQ_NUM / bpm;                 /* the grid moves a step, exactly: the remainder carried */
     sq.grid_rem += SQ_NUM % bpm;
     while (sq.grid_rem >= bpm) { sq.grid_rem -= bpm; sq.grid_at++; }
-    sq.step = (uint8_t)(s + 1u >= pat_len() ? 0u : s + 1u);
+    sq.step = (uint8_t)(s + 1u >= sqp_len() ? 0u : s + 1u);
 #ifdef GB1_HOST
     printf("%6u ms  step %u at smp %u\n", fm1_ms, s, at);
 #endif
 }
 
-static void sq_start(void)
+static void sq_start_at(uint32_t at)            /* sqp from sample `at` */
 {
     uint32_t l;
     if (sq.playing) return;
     for (l = 0; l < PAT_LANES; l++) { sq.snd[l] = -1; sq.prev[l] = -1; sq.vox[l] = NV_MAX; }
     sq.step = 0;
-    sq.grid_at = smp_now + 256u;                /* (the next buffer but one: room to queue step 1) */
+    sq.fired = 0;
+    sq.grid_at = at;
     sq.grid_rem = 0;
     sq.clk_at = sq.grid_at;
     sq.clk_rem = 0;
@@ -223,16 +247,23 @@ static void sq_start(void)
     if (!clock_off) sq_midi(sq.grid_at, 0xFA, 0, 0);
     dirty = BANDS_ALL;
 }
+static void sq_start(void) { sq_start_at(smp_now + 256u); }   /* (the next buffer but one: room to queue step 1) */
+
+static void sq_cut(uint32_t at)                 /* the lanes' notes end at sample `at`; the clock stops */
+{
+    uint32_t l;
+    q_at(at);
+    for (l = 0; l < PAT_LANES; l++) lane_off(l, at, 1);
+    sq.playing = 0;
+    sq.head_due = 0;
+}
 
 static void sq_stop(void)
 {
-    uint32_t l, now = smp_now;
+    uint32_t now = smp_now;
     if (!sq.playing) return;
-    q_at(now);
-    for (l = 0; l < PAT_LANES; l++) lane_off(l, now, 1);
+    sq_cut(now);
     if (!clock_off) sq_midi(now, 0xFC, 0, 0);
-    sq.playing = 0;
-    sq.head_due = 0;
     sq_auth = 0;
     set_patch_live();
     dirty = BANDS_ALL;
@@ -240,7 +271,7 @@ static void sq_stop(void)
 
 static void sq_run(void)                        /* the main loop, each time round: MIDI out due, clock, steps due */
 {
-    uint32_t now = smp_now, bpm = pat_bpm(), len = pat_len();
+    uint32_t now = smp_now, bpm = sqp_bpm();
     while (sq_or != sq_ow && (int32_t)(now - sq_out[sq_or % 64u].at) >= 0) {
         const uint8_t *m = &sq_out[sq_or % 64u].st;
         midi_send(m[0], m[1], m[2]);
@@ -264,10 +295,11 @@ static void sq_run(void)                        /* the main loop, each time roun
         }
     for (;;) {
         uint32_t at;
-        if (sq.step >= len) sq.step = 0;        /* (the length was shortened) */
+        if (sq.step >= sqp_len()) sq.step = 0;  /* (the length was shortened) */
         at = sq_step_at(sq.step);
         if ((int32_t)(at - now) >= (int32_t)SQ_AHEAD) break;
         sq_fire(at);
+        if (!sq.playing) break;                 /* (a chain went on to a take, or ended) */
     }
 }
 
@@ -374,8 +406,27 @@ static uint32_t sq_save(uint32_t s)             /* 0 kept; 4 erase failed; 5 wri
 #endif
     return 0;
 }
+static void demo_patch_set(void)                /* the demo song's patch, playing (shown as edited; the library keeps its own) */
+{
+    unpack(&cur, DEMO_PATCH);
+    edited = 1;
+    bend14 = 0;
+    set_patch_live();
+    dirty = BANDS_ALL;
+}
 static int sq_load(uint32_t s)                  /* 0 loaded; -1 nothing whole there */
 {
+    if (s >= PAT_DEMO && s < PAT_DEMO + DEMO_N) {   /* a demo pattern: a copy to look at, play and edit */
+        memcpy(pat, DEMO_PAT[s - PAT_DEMO], PAT_BYTES);
+        sq.from_demo = (uint8_t)(s - PAT_DEMO + 1u);
+        if (sq.cursor >= pat_len()) sq.cursor = 0;
+        if (!sq.playing || sqp == pat) sq_lanes_refresh();
+        demo_patch_set();
+#ifdef GB1_HOST
+        printf("%6u ms  pattern loaded from demo D%u: %u steps, %u BPM, crc %08X\n", fm1_ms, s - PAT_DEMO + 1u, pat_len(), pat_bpm(), pat_crc(pat));
+#endif
+        return 0;
+    }
     if (s >= PAT_SLOTS || store_read(PAT_AT + s * PAT_SLOT_LEN, pat_io, PAT_BYTES) || !pat_ok(pat_io)) {
 #ifdef GB1_HOST
         printf("%6u ms  pattern slot %u refused\n", fm1_ms, s + 1u);
@@ -383,10 +434,11 @@ static int sq_load(uint32_t s)                  /* 0 loaded; -1 nothing whole th
         return -1;
     }
     memcpy(pat, pat_io, PAT_BYTES);
+    sq.from_demo = 0;
     if (sq.cursor >= pat_len()) sq.cursor = 0;
-    sq_lanes_refresh();
+    if (!sq.playing || sqp == pat) sq_lanes_refresh();
 #ifdef GB1_HOST
-    printf("%6u ms  pattern loaded from slot %u: %u steps, %u BPM\n", fm1_ms, s + 1u, pat_len(), pat_bpm());
+    printf("%6u ms  pattern loaded from slot %u: %u steps, %u BPM, crc %08X\n", fm1_ms, s + 1u, pat_len(), pat_bpm(), pat_crc(pat));
 #endif
     return 0;
 }
@@ -415,28 +467,40 @@ static void sq_init(void)                       /* power-on: slot 1's pattern if
 }
 
 /* ---- the buttons, by the main loop. SAVE over a kept pattern asks first (a second SAVE within 3 s), as takes do */
-static void sq_save_button(void)
+static void sq_save_button(void)                /* over a demo slot: never; a demo pattern loaded, to a slot: COPY DEMO TO SLOT */
 {
     uint32_t s = sq.slot;
+    if (s >= PAT_DEMO) {
+        tk_sayn("DEMO D", s - PAT_DEMO + 1u, " READ-ONLY: SAVE ON 1-8", 0); report(RP_PAT_ERROR, s + 1u); return;
+    }
     if ((sq.used >> s & 1u) && !confirmed(CF_PAT_SAVE, s)) {
         tk_sayn("OVERWRITE PATTERN ", s + 1u, "? SAVE AGAIN", 3000u); report(RP_PAT_ASK_SAVE, s + 1u); return;
     }
     if (sq_save(s)) { tk_say("SAVE FAILED"); report(RP_PAT_ERROR, s + 1u); }
+    else if (sq.from_demo) {
+        char a[24] = "D? COPIED TO PATTERN ";
+        a[1] = (char)('0' + sq.from_demo);
+        sq.from_demo = 0;
+        tk_sayn(a, s + 1u, "", 0); report(RP_PAT_SAVED, s + 1u);
+    }
     else { tk_sayn("PATTERN ", s + 1u, " SAVED", 0); report(RP_PAT_SAVED, s + 1u); }
 }
 static void sq_load_button(void)                /* an empty slot: a new pattern */
 {
     uint32_t s = sq.slot;
     cfm.what = CF_NONE;
-    if (!sq_load(s)) { tk_sayn("PATTERN ", s + 1u, " LOADED", 0); report(RP_PAT_LOADED, s + 1u); }
+    if (s >= PAT_DEMO && !sq_load(s)) { tk_sayn("DEMO D", s - PAT_DEMO + 1u, " LOADED (READ-ONLY)", 0); report(RP_PAT_LOADED, s + 1u); }
+    else if (!sq_load(s)) { tk_sayn("PATTERN ", s + 1u, " LOADED", 0); report(RP_PAT_LOADED, s + 1u); }
     else if (sq.used >> s & 1u) { tk_sayn("PATTERN ", s + 1u, " DAMAGED", 0); report(RP_PAT_ERROR, s + 1u); }
-    else { pat_new(pat); sq.cursor = 0; tk_sayn("SLOT ", s + 1u, " EMPTY: NEW", 0); report(RP_PAT_EMPTY, s + 1u); }
+    else { pat_new(pat); sq.from_demo = 0; sq.cursor = 0; tk_sayn("SLOT ", s + 1u, " EMPTY: NEW", 0); report(RP_PAT_EMPTY, s + 1u); }
 }
 
 static void sq_rec_button(void) { sq.entry = !sq.entry; dirty = BANDS_ALL; out16(RP_PAT_STATE, sq.playing | sq.entry << 1); }
-static void sq_play_button(void)
+static void chain_stop(void);
+static void sq_play_button(void)                /* (a chain playing a pattern: PLAY stops the chain) */
 {
-    if (sq.playing) sq_stop(); else sq_start();
+    if (sq.chain) chain_stop();
+    else if (sq.playing) sq_stop(); else sq_start();
     out16(RP_PAT_STATE, sq.playing | sq.entry << 1);
 }
 
@@ -478,7 +542,7 @@ static void draw_step(void)                     /* the lane, the grid of the cur
             }
         }
     }
-    if (sq.playing && sq.head / 16u == pg) cv_rect(18 + 13 * (int32_t)(sq.head % 16u), 110, 12, 3, G_LITE);
+    if (sq.playing && !sq.chain && sq.head / 16u == pg) cv_rect(18 + 13 * (int32_t)(sq.head % 16u), 110, 12, 3, G_LITE);
     p = put_int(put_str(s, "STEP "), (int32_t)sq.cursor + 1, 0);
     *p++ = ' ';
     if (cb[1] & 0x7Fu) { p = put_note(p, cb[0] & 0x7Fu); if (cb[0] & 0x80u) p = put_str(p, " TIE"); if (cb[1] & 0x80u) p = put_str(p, " ACC"); }
@@ -516,11 +580,14 @@ static void draw_pat(void)                      /* tempo, swing, length, the lan
         } else put_str(p, "THE PATCH PLAYING");
         cv_text(6, y, &FONT_S, s, l == sq.lane ? G_PALE : G_DIM);
     }
-    for (i = 0; i < PAT_SLOTS; i++) {           /* the slots: filled = a pattern kept there; framed = K4's */
+    for (i = 0; i < PAT_SLOTS; i++) {           /* the slots: filled = a pattern kept there; framed = K4's. K4 past 8:
+                                                   the demo's D1..D8 (always there) */
         int32_t x = 10 + 28 * (int32_t)i, y = 126;
-        char n[2] = {(char)('1' + i), 0};
-        if (i == sq.slot) cv_rect(x - 2, y - 2, 26, 22, G_PALE);
-        cv_rect(x, y, 22, 18, sq.used >> i & 1u ? G_MID : G_BOX);
-        text_c(x, 22, y + 1, n, sq.used >> i & 1u ? G_BG : G_DIM);
+        uint32_t demo = sq.slot >= PAT_DEMO, full = demo || (sq.used >> i & 1u);
+        char n[3] = {(char)(demo ? 'D' : '1' + i), (char)(demo ? '1' + i : 0), 0};
+        if (i == sq.slot % PAT_SLOTS) cv_rect(x - 2, y - 2, 26, 22, G_PALE);
+        cv_rect(x, y, 22, 18, full ? (demo ? G_LITE : G_MID) : G_BOX);
+        text_c(x, 22, y + 1, n, full ? G_BG : G_DIM);
     }
+    if (sq.slot >= PAT_DEMO) cv_text(6, 146, &FONT_S, "DEMO: SEL LOADS, SAVE ON 1-8", G_DIM);
 }

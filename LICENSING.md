@@ -11,13 +11,17 @@ If you give someone a firmware built from it, give them its complete source unde
 | The wiring `firmware/src/platform.c`, the host mode `tests/fw/host.c`, `docs/API.md`, `docs/RULES.md` | zvenson ([Dinghy](https://github.com/zvenson/dinghy)), with OPN-1's and SID-1's changes (putchdev) |
 | `tools/gen_font.py`; the write-queue audio pattern, the library store and the channel 16 patch protocol in `firmware/src/gb1.c`; `tests/fw/library_test.py` and `tests/fw/run_host.sh`, adapted | The SID-1 authors (putchdev) |
 | The FM-1 update protocol and package reader for the browser, `js/vendor/fm1ota.js` and `js/vendor/fm1pkg.js`, unmodified, as published in [CRT-4](https://github.com/devrvega/CRT-4) (commit 661fc79) | Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments ([Felucca](https://github.com/hugelton/Felucca)) |
-| GB-1's own code: `firmware/src/gb_apu.c`, `gb_apu.h`, `gb1.c`, `gb1_take.c`, `gb1_pitch.h`, the generated `gb1_tables.h` and `gb1_factory.h`, `tools/gen_gb_tables.py`, `tools/gen_factory.mjs`, `tests/fw/apu_test.c`, `tests/fw/gen_apu_ref.mjs`, `tests/fw/run_tests.sh`, `tests/fw/take_test.py`, the web synth and installer (`index.html`, `install.html`, `css/`, `js/` but `js/vendor/`, `tests/*.test.mjs`, `tools/render-demos.mjs`) | Copyright (C) 2026 Amy (DjRaptorG) and Rai |
+| GB-1's own code: `firmware/src/gb_apu.c`, `gb_apu.h`, `gb1.c`, `gb1_take.c`, `gb1_step.c`, `gb1_chain.c`, `gb1_pitch.h`, the generated `gb1_tables.h`, `gb1_factory.h` and `gb1_demo.h`, `tools/gen_gb_tables.py`, `tools/gen_factory.mjs`, `tools/demo_korobeiniki.mjs` and `tools/render-demo-song.mjs`, `docs/DEMO.md`, `tests/fw/seq_test.py`, `tests/fw/apu_test.c`, `tests/fw/gen_apu_ref.mjs`, `tests/fw/run_tests.sh`, `tests/fw/take_test.py`, the web synth and installer (`index.html`, `install.html`, `css/`, `js/` but `js/vendor/`, `tests/*.test.mjs`, `tools/render-demos.mjs`) | Copyright (C) 2026 Amy (DjRaptorG) and Rai |
 
 GB-1's changes to the platform files: its name, USB product string and identity (`platform.c`, `usb.c`,
 `tools/build.py`), its flash store address and take area (`platform.c`), the host build switch (`platform.c`, `tests/fw/host.c`),
 and the app it builds (`tools/build.py`, `build.sh`). Their copyright and SPDX headers are kept as they were.
 
 None of SID-1's SID chip emulation (`sid.c`, `sid.h`, `sid_tables.h`, reSID) is in GB-1.
+
+The demo song (`tools/demo_korobeiniki.mjs` and the files written from it): the melody is Korobeiniki, a
+traditional Russian folk song (1861), in the public domain; the arrangement is original, by Amy (DjRaptorG) for
+GB-1, under GPL-3.0. It is not the Tetris arrangement.
 
 ## Third-party material
 

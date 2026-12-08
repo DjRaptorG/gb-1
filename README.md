@@ -4,7 +4,8 @@
 
 GB-1 emulates the original Game Boy's audio unit (the APU) and turns it into a "pick a patch, play it on the keys"
 chip synth, in the spirit of putchdev's OPN-1 and SID-1 firmwares for the M-VAVE FM-1. Since 0.3 it also strings your
-recorded takes into songs (CHAIN) and has a small four-lane step sequencer (STEP). The web version is the sound-design prototype, and later the patch manager; the FM-1 firmware
+recorded takes into songs (CHAIN) and has a small four-lane step sequencer (STEP); since 0.3.1 a chain can string
+patterns too, and a [demo song](#the-demo-song) is built in. The web version is the sound-design prototype, and later the patch manager; the FM-1 firmware
 (`firmware/`, [below](#fm-1-firmware)) runs the same chip and driver, ported to integer C.
 
 By [Amy (DjRaptorG)](https://github.com/DjRaptorG) for [Rai](https://github.com/tsali).
@@ -134,25 +135,32 @@ Every take, chain and step action is confirmed three ways, so nothing depends on
 | 0x09 (9) | step | CHAIN: jumped to this step |
 | 0x0C (12) | 1 / 0 | CHAIN started / stopped |
 | 0x0D (13) | step | CHAIN: this step began |
-| 0x0E (14) | take slot | CHAIN: step skipped, its slot is empty |
-| 0x0F to 0x13 (15 to 19) | chain slot 1..4 | CHAIN saved, loaded, empty, overwrite asked, error |
+| 0x0E (14) | slot code + 1 | CHAIN: step skipped, its slot is empty (1..8 T1..T8, 9..16 P1..P8, 17..24 D1..D8) |
+| 0x0F to 0x13 (15 to 19) | chain slot 1..4, 5 DEMO | CHAIN saved, loaded, empty, overwrite asked, error |
 | 0x14 to 0x1A (20 to 26) | take slot 1..8 | TAKE saved, loaded, empty (0: nothing to save), overwrite asked, clear asked, cleared, error |
-| 0x20 to 0x24 (32 to 36) | pattern slot 1..8 | PATTERN saved, loaded, empty, overwrite asked, error |
+| 0x20 to 0x24 (32 to 36) | pattern slot 1..8, 9..16 D1..D8 | PATTERN saved, loaded, empty, overwrite asked, error |
 | 0x25 (37) | 0 RECORD, 1 STEP, 2 CHAIN | the mode changed |
 | 0x26 (38) | 0 stop, 1 armed, 2 rec, 3 play, 4 overdub | the recorder's state changed |
 | 0x27 (39) | bit 0 playing, bit 1 step entry | the pattern's state changed |
 
 ## CHAIN mode
 
-CHAIN plays your saved takes one after another, as a song: take 1, then take 2, then take 3, and round again (LOOP)
-or once through (ONCE). It is made for performing.
+CHAIN plays your saved takes and patterns one after another, as a song: take 1, then pattern 2, then take 3, and
+round again (LOOP) or once through (ONCE). Chain your loops into a song. It is made for performing.
 
-- A chain has up to **16 steps**. Each step is a **take slot (1 to 8)** and how many times it plays, its **repeats
-  (1 to 16)**: step 1 x4, step 2 x2, steps 3 to 5 x1.
+- A chain has up to **16 steps**. Each step is a **slot** and how many times it plays, its **repeats (1 to 16)**:
+  step 1 x4, step 2 x2, steps 3 to 5 x1. A slot is a **take (T1 to T8)**, a **STEP pattern (P1 to P8)** or a
+  **demo pattern (D1 to D8**, the [demo song](#the-demo-song)'s, read-only). A pattern's pass is its whole length.
 - Until you edit one, the chain is **every slot that holds a take, in order, once each, looping**.
 - Each take plays as the recorder plays it, with its own patch. Its own LOOP / ONCE does not count here; each repeat
   is one pass. The next take starts at the very millisecond the last one ends: no gap, no overlap (the old take's
   notes end, then the new one's begin), no drift.
+- **Pattern to pattern is exact to the sample**: the next pattern's first step is the 16th after the last one's
+  last step, with no gap and no drift however long it runs. If the two patterns' tempos differ, the next pattern's
+  tempo applies from its first step (while the tempo stays the same, the step grid carries straight on). Between a
+  take and a pattern the hand-over is within one audio buffer (5.8 ms), as takes are timed in milliseconds.
+- A pattern step plays in AUTHENTIC with the patch playing (a take step before it leaves its own patch there); a
+  demo step sets the demo patch. In POLY each lane plays the pattern's own lane patches.
 - A step whose slot is empty is skipped, with the low buzz.
 - You can play live over the chain.
 - **Live next step.** While a chain plays, turn **K1** on the CHAIN page, or **hold SEQ and turn K1** on any page, or
@@ -164,20 +172,21 @@ or once through (ONCE). It is made for performing.
   from there. Live jumps never change the stored chain.
 - While SEQ is held the keys only pick steps (or take slots when no chain plays): they do not sound, and they are
   not recorded. Let go of SEQ and they play again. SEQ used this way does not change the page.
-- **4 chains** are kept in flash (and 4 in the page), each with a CRC: a damaged one is never loaded.
+- **4 chains** are kept in flash (and 4 in the page), each with a CRC: a damaged one is never loaded. Past them is
+  **DEMO**, the demo song's chain: play it, edit it in memory, but SAVE refuses it (it is not in your slots).
 
 On the FM-1, the CHAIN page:
 
 | Control | What it does |
 | --- | --- |
 | K1 | stopped: the cursor (a step). Playing: NEXT, the step queued to play next |
-| K2 | the cursor step's take slot |
+| K2 | the cursor step's slot: T1 to T8, P1 to P8, D1 to D8 |
 | K3 | its repeats |
 | K4 | stopped: the chain's length (new steps take the slot after the last one). Playing: JUMP AT PASS / STEP |
 | SEL | stopped: insert a copy of the cursor step after it. Playing: jump now |
 | REC | delete the cursor step (in CHAIN mode, on this page) |
 | ALGORITHM | LOOP / ONCE |
-| PRESETS | the chain slot, 1 to 4: it loads at once (an empty slot gives the default chain) |
+| PRESETS | the chain slot, 1 to 4, then DEMO: it loads at once (an empty slot gives the default chain) |
 | SAVE | keep the chain in its slot (over a kept chain: asks first, SAVE again) |
 | PLAY | start / stop the chain |
 
@@ -223,7 +232,11 @@ A small step sequencer for the four channels.
   buffers early and applied at their very sample.
 - **MIDI out:** lane n's notes on channel n (1 to 4), as they sound, also with LOCAL OFF. MIDI clock (24 a beat,
   START, STOP) while it plays, unless CLOCK is off (GLO, GLO again, K3).
-- 8 patterns in flash (and 8 in the page), each with a CRC.
+- 8 patterns in flash (and 8 in the page), each with a CRC. Past them, the demo song's 8 patterns, **D1 to D8**:
+  read-only, built in. Load one to look at it, play it and edit it (its patch comes with it); SAVE never writes a demo
+  slot. **COPY DEMO TO SLOT**: on the FM-1, load the D pattern, turn K4 to one of your slots (1 to 8) and SAVE (over
+  a kept pattern it asks first: SAVE again within 3 s); on the page, COPY DEMO, TO SLOT, COPY DEMO TO SLOT (the same
+  two presses).
 
 On the FM-1: SEQ from the CHAIN page gives the STEP page, SEQ again its PATTERN page.
 
@@ -232,7 +245,7 @@ On the FM-1: SEQ from the CHAIN page gives the STEP page, SEQ again its PATTERN 
 | K1 | NOTE (turn left past the lowest: REST) | TEMPO |
 | K2 | VELOCITY | SWING |
 | K3 | ACCENT | LENGTH |
-| K4 | TIE | the pattern slot (1 to 8) |
+| K4 | TIE | the pattern slot (1 to 8, then D1 to D8) |
 | ALGORITHM | the cursor | the armed lane's patch slot (POLY, lanes 1 to 3) |
 | SEL | the next lane; in step entry: a REST | load the slot (empty: a new pattern) |
 | SAVE | keep the pattern; in step entry: a TIE | keep the pattern (over a kept one: asks first) |
@@ -259,8 +272,30 @@ files carry them as hex (`bytes`) beside readable fields.
 | 12 to 15 | CRC-32 (little endian) of all 528 bytes with these four as 0 |
 | 16 to 527 | the steps, lane by lane, 64 each, 2 bytes a step: tie << 7 or the note; accent << 7 or the velocity (0 = rest) |
 
-A chain is 44 bytes: "GB1C", version 1, steps, once, jump at (0 pass, 1 step), the 16 slots, the 16 repeats, and a
-CRC-32 of bytes 4 to 39.
+A chain is 44 bytes: "GB1C", the version, steps, once, jump at (0 pass, 1 step), the 16 slot codes, the 16 repeats,
+and a CRC-32 of bytes 4 to 39. A slot code is 0 to 7 a take (T1 to T8), 8 to 15 a pattern (P1 to P8), 16 to 23 a
+demo pattern (D1 to D8). Version 1 (0.3's) allows takes only; version 2 allows all 24. A chain of takes only is
+still written as version 1, byte for byte as 0.3 wrote it, so 0.3 can read it, and every 0.3 chain loads in 0.3.1.
+
+## The demo song
+
+**Melody: Korobeiniki, traditional Russian folk song (1861), public domain. Arrangement: original, by Amy
+(DjRaptorG) for GB-1, GPL-3.0. Not the Tetris arrangement.**
+
+A complete song in GB-1 itself, for learning how a STEP song is built: E minor, 150 BPM, 8 patterns of 4 bars (D1 to
+D8) and a chain (DEMO, once through, 51.2 seconds). A sparse intro statement of the A section, the full band, a
+contrasting B section of new material, and a final A an octave up with a fill and an ending. The melody plays on
+pulse 1 with ties and accents, pulse 2 has a counter-line, the wave channel a walking bass, the noise channel the
+drums with a fill at every section's end. [docs/DEMO.md](docs/DEMO.md) walks through it pattern by pattern.
+
+- **Page:** DEMO SONG plays it (again: stops), and the CHAIN pane shows the grid of the pattern playing with its
+  playhead. COPY TO MY SLOT copies the demo pattern playing into a slot of your own.
+- **FM-1:** SEQ to the CHAIN page, PRESETS back once to DEMO SONG, PLAY.
+- It lives in the firmware (`firmware/src/gb1_demo.h`, in flash) and the page (`js/demo.js`), never in your
+  slots, so it overwrites nothing and every update brings it back. Both are written by one file,
+  `tools/demo_korobeiniki.mjs` (`node tools/demo_korobeiniki.mjs`; `--check` fails if they drift), which holds
+  every note in a small text language.
+- `node tools/render-demo-song.mjs out.wav` renders it offline from the page's core (22,050 Hz mono).
 
 ### Playing the web synth from the FM-1
 
@@ -409,7 +444,7 @@ drums, sweep effects and a POLY pad.
 
 ```sh
 node tests/recorder.test.mjs   # the recorder: timing, overdub and undo, once, a full take, JSON round trip
-node tests/seq.test.mjs        # CHAIN, STEP, the two-press confirm, REC held for a new take, the chirps
+node tests/seq.test.mjs        # CHAIN, STEP, the two-press confirm, REC held for a new take, the chirps, the demo
 node tests/install.test.mjs    # the install page's logic against a simulated FM-1 on mocked WebMIDI ports
 ```
 
@@ -418,7 +453,12 @@ slots skipped, the live queue applied at the end of the pass or of the step, rep
 hanging notes end first), the stored chain untouched, the 44-byte chain and 528-byte pattern frames round trip and
 refuse damaged data; step times at 44.1 and 48 kHz from 40 to 300 BPM with swing over 20,000 steps (no drift),
 rest, tie and accent, length 20 as two pages, the lanes in AUTHENTIC (lane 2 on CH2 of voice 0, at its sample) and
-POLY (a lane's own patch, lane 4's SNARE); and that every chirp sounds on its own APU and is silent when off.
+POLY (a lane's own patch, lane 4's SNARE); and that every chirp sounds on its own APU and is silent when off. Since
+0.3.1 also: 0.3's chain frames load as take steps and a take-only chain is written as 0.3 wrote it; version 2 frames
+round trip and bad ones are refused; takes and patterns in one chain, hand-over to the ms; pattern to pattern exact
+to the sample with tempo changes over 20 minutes (and a minute on the firmware); jump now and the live NEXT inside
+patterns; the demo the same bytes in C and JS, read-only, copied to a slot with the two-press confirm and back byte
+for byte (also after a reboot on the firmware); the DEMO chain read-only and to the sample.
 
 `window.gb1` in the page is a small automation and debug hook (`gb1.noteOn(60)`, `gb1.selectPatch('KICK')`,
 `gb1.setMode('poly', 6)`, `gb1.state()`, `gb1.recorder`, `gb1.chain`, `gb1.seq()`, `gb1.setSeqMode('step')`,
@@ -435,6 +475,8 @@ POLY (a lane's own patch, lane 4's SNARE); and that every chirp sounds on its ow
 | `js/chain.js` | CHAIN mode: the chain player and its 44-byte frame |
 | `js/sequencer.js` | STEP mode: the pattern frame and the step clock |
 | `js/chirps.js` | the confirmation chirps |
+| `js/demo.js`, `firmware/src/gb1_demo.h` | the demo song (written by `tools/demo_korobeiniki.mjs`, its one source) |
+| `tools/render-demo-song.mjs`, `docs/DEMO.md` | the demo song as a WAV, and how it is built |
 | `firmware/releases/` | the released packages, served to the web installer |
 | `firmware/stock/` | M-VAVE's FM-1 V15 recovery image (Apache-2.0, unmodified) for "Restore stock" |
 | `js/apu.js` | the DMG APU core (pure, portable) |
@@ -448,11 +490,12 @@ POLY (a lane's own patch, lane 4's SNARE); and that every chirp sounds on its ow
 
 ## FM-1 firmware
 
-Version 0.3. Version 0.1 ran on a real FM-1 (flash chip 0xB36014): the sound, the keys and patch select, editing
+Version 0.3.1. Version 0.1 ran on a real FM-1 (flash chip 0xB36014): the sound, the keys and patch select, editing
 and SAVE, a saved patch surviving a power cycle, and the AUTHENTIC and POLY modes all worked. 0.2's take recorder
 was then tried on hardware too: record, overdub, save, a power cycle, load and playback all worked. 0.3 adds CHAIN
 mode, STEP mode, the overwrite and clear confirmations, the big toasts, the chirps and the channel 16 reports; those
-pass every test that runs on a computer but **have not yet been tried on hardware**. The GLOBAL page's audio load
+pass every test that runs on a computer but **have not yet been tried on hardware**; 0.3 itself has been installed on
+one. 0.3.1's patterns in chains and the demo song are likewise **not yet tried on hardware**. The GLOBAL page's audio load
 figure has not been read on hardware yet either.
 
 ### What it is
@@ -555,6 +598,8 @@ A slot is empty when its first byte is 0.
 | 0xC4000 to 0xCC000 | 8 STEP patterns, 4 KiB each | the 528-byte frame, its header (with its CRC) written last |
 | 0xCC000 to 0xD0000 | 4 chains, 4 KiB each | the 44-byte frame with its CRC, the magic written last |
 
+The demo song is not in this map: it is part of the firmware image (const data, read from flash in place).
+
 The library sits past OPN-1's (0x97000) and SID-1's (0xA7000 to 0xB0000) stores, so switching between the three keeps
 all their patches. A save cut short reads as an empty slot, and damaged data (a wrong CRC or a value out of range)
 is never loaded. The takes, patterns and chains are inside the region other Felucca-platform firmwares may use for
@@ -598,7 +643,7 @@ GB-1 project folder:
 
 1. Get the project: **Code > Download ZIP** on GitHub and unzip it, or
    `git clone https://github.com/DjRaptorG/gb-1.git`.
-2. The package is in the project as `firmware/releases/gb1-0.3.fwsc`, and attached to the
+2. The package is in the project as `firmware/releases/gb1-0.3.1.fwsc`, and attached to the
    [latest release](https://github.com/DjRaptorG/gb-1/releases/latest).
 
 Close anything else that talks to the FM-1 over MIDI first, including the GB-1 pages and any DAW. On Windows only
@@ -609,7 +654,7 @@ Open Command Prompt in the project folder and run:
 
 ```bat
 py -m pip install mido python-rtmidi
-py tools\fm1_install.py firmware\releases\gb1-0.3.fwsc
+py tools\fm1_install.py firmware\releases\gb1-0.3.1.fwsc
 ```
 
 **macOS.** Install Python from [python.org](https://www.python.org/downloads/) (or `brew install python`). Open
@@ -618,14 +663,14 @@ Terminal in the project folder and run:
 ```sh
 python3 -m venv ~/.venv/fm1
 ~/.venv/fm1/bin/pip install mido python-rtmidi
-~/.venv/fm1/bin/python tools/fm1_install.py firmware/releases/gb1-0.3.fwsc
+~/.venv/fm1/bin/python tools/fm1_install.py firmware/releases/gb1-0.3.1.fwsc
 ```
 
 **Linux.** On Debian or Ubuntu:
 
 ```sh
 sudo apt install python3-mido python3-rtmidi
-python3 tools/fm1_install.py firmware/releases/gb1-0.3.fwsc
+python3 tools/fm1_install.py firmware/releases/gb1-0.3.1.fwsc
 ```
 
 On other distributions, use the macOS commands (Python's `venv` module may be a separate package).
@@ -650,11 +695,26 @@ and 16).
 3. **FM-1 firmware:** 0.1 played on a real FM-1. 0.2: the take recorder, MIDI out and LOCAL OFF to play the web
    synth from the FM-1, the page following the FM-1's patch, and the web installer.
 4. **0.3:** CHAIN mode (the saved takes as a song, with live next-step control), STEP mode (four lanes, 16 to 64
-   steps), confirmations you can hear and read big. Built and tested on a computer; to be tried on hardware.
+   steps), confirmations you can hear and read big. Built and tested on a computer; installed on hardware, its modes
+   to be tried there.
+5. **0.3.1:** patterns in chains, the demo song. Built and tested on a computer; to be tried on hardware.
 
 ## Release notes
 
-### 0.3 (not yet tried on hardware)
+### 0.3.1 (not yet tried on hardware)
+
+- **Patterns in chains**: a chain step is a take (T1 to T8), a pattern (P1 to P8) or a demo pattern (D1 to D8), with
+  the same repeats, live NEXT, jump now and JUMP AT PASS / STEP (a pattern's pass is its whole length). Pattern to
+  pattern is exact to the sample, each pattern at its own tempo from its first step. Chains of takes only are saved
+  as 0.3 saved them; 0.3's chains load as they are.
+- **The demo song**: Korobeiniki (traditional, 1861, public domain) in an original arrangement for GB-1 (not the
+  Tetris arrangement): 8 read-only patterns D1 to D8 and the DEMO chain, built into the firmware and the page. DEMO
+  SONG on the page (with the grid following), PRESETS to DEMO on the FM-1. COPY DEMO TO SLOT, asking first over a
+  kept pattern. [docs/DEMO.md](docs/DEMO.md) explains it.
+- The page's layout keeps a 16 px side margin on phones.
+- 0.3 and 0.2 stay installable from the web installer.
+
+### 0.3 (installed on hardware; its new modes not yet tried there)
 
 - **CHAIN mode**: the take slots played in a row, up to 16 steps of a slot and 1 to 16 repeats, LOOP or ONCE,
   seamless to the millisecond; live next step (K1, or SEQ held with K1 or a white key), jumping at the end of the

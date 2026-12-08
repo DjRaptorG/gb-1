@@ -1070,9 +1070,9 @@ static const knob_t KNOB[NPAGE][4] = {
     {{"MODE", 0, NMODE - 1, 1}, {"VOICES", 1, NV_MAX, 1}, {"GRIT", 0, 1, 1}, {"BEND", 0, 24, 1}},
     {{"MASTER", 0, 7, 1}, {"LOCAL", 0, 1, 1}, {"CLOCK", 0, 1, 1}, {"CHIRPS", 0, 1, 1}},
     {{"SLOT", 1, 8, 1}, {"MODE", 0, 1, 1}, {"", 0, 0, 0}, {"CLEAR", -1, 1, 1}},
-    {{"STEP", 1, 16, 1}, {"TAKE", 1, 8, 1}, {"REPEATS", 1, 16, 1}, {"LENGTH", 1, 16, 1}},
+    {{"STEP", 1, 16, 1}, {"SLOT", 1, 24, 1}, {"REPEATS", 1, 16, 1}, {"LENGTH", 1, 16, 1}},
     {{"NOTE", -1, 127, 1}, {"VELOCITY", 1, 127, 1}, {"ACCENT", 0, 1, 1}, {"TIE", 0, 1, 1}},
-    {{"TEMPO", 40, 300, 1}, {"SWING", 50, 75, 1}, {"LENGTH", 1, 64, 1}, {"SLOT", 1, 8, 1}},
+    {{"TEMPO", 40, 300, 1}, {"SWING", 50, 75, 1}, {"LENGTH", 1, 64, 1}, {"SLOT", 1, 16, 1}},
 };
 static int32_t tk_knob_get(uint32_t k);
 static void tk_knob_set(uint32_t k, int32_t v);
@@ -1345,6 +1345,8 @@ static void knob_text(uint32_t pg, uint32_t k, int32_t v, char *s)
     case PG_TAKE * 4 + 3: put_str(s, "TURN x2"); return;
     case PG_STEP * 4 + 0: if (v < 0) put_str(s, "REST"); else put_note(s, (uint32_t)v); return;
     case PG_PAT * 4 + 1: put_str(put_int(s, v, 0), "%"); return;
+    case PG_CHAIN * 4 + 1: s[0] = "TPD"[(v - 1) >> 3 & 3]; put_int(s + 1, ((v - 1) & 7) + 1, 0); return;   /* T1..T8 P1..P8 D1..D8 */
+    case PG_PAT * 4 + 3: if (v > 8) { s[0] = 'D'; put_int(s + 1, v - 8, 0); return; } break;
     case PG_CHAIN * 4 + 2: put_int(put_str(s, "x"), v, 0); return;
     case PG_CHAIN * 4 + 3: if (chain_on) { put_str(s, v >= 2 ? "STEP" : "PASS"); return; } break;
     }

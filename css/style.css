@@ -274,7 +274,14 @@ footer a { color: inherit; text-decoration: underline; text-underline-offset: 2p
   padding: 14px 20px; font-size: clamp(26px, 7vw, 40px); font-weight: 800; letter-spacing: 1px; text-align: center;
   box-shadow: 0 10px 30px rgba(0, 0, 0, .35); pointer-events: none;
 }
+.chain-follow { margin-top: 8px; }
+.follow-name { font-weight: 700; color: var(--navy); font-size: 14px; }
+.grid.follow .cell { cursor: default; display: flex; align-items: center; justify-content: center; }
+#demoSong { margin-left: auto; }
 @media (max-width: 520px) {
+  .gb { padding-left: 16px; padding-right: 16px; }
+  .chain-list li { padding: 4px 8px; }
+  #demoSong { margin-left: 0; }
   .grid .cell { height: 26px; font-size: 0; }
   .chain-list li { grid-template-columns: 2.4em minmax(0, 1fr) minmax(0, 1fr) auto auto; }
   .chain-list label span { display: none; }

@@ -9,12 +9,16 @@
 //   STEP   (js/sequencer.js, js/engine.js) step times at several tempos with swing and no drift, rest and tie,
 //          length and pages, the lanes in AUTHENTIC and POLY to the sample, the pattern frame round trip and
 //          damaged ones refused
+//   SONG   (0.3.1) chain frames v1 and v2, takes and patterns in one chain, pattern to pattern exact to the sample
+//          over 20 minutes with tempo changes, jump now in a pattern, the demo (C and JS alike, read-only, copied)
 //   CHIRPS (js/chirps.js, js/engine.js) each one plays on its own APU, off when off
 // Run: node tests/seq.test.mjs
 import { Recorder, EV, ST, Confirm } from '../js/recorder.js';
-import { ChainPlayer, defaultChain, packChain, unpackChain, RP, Q_STEP } from '../js/chain.js';
+import { ChainPlayer, defaultChain, packChain, unpackChain, RP, Q_STEP, slotName, slotKind, K_PAT, K_DEMO } from '../js/chain.js';
 import * as SQ from '../js/sequencer.js';
-import { GBSynth } from '../js/engine.js';
+import { GBSynth, packPatch } from '../js/engine.js';
+import * as DEMO from '../js/demo.js';
+import { readFileSync } from 'node:fs';
 import { CHIRPS } from '../js/chirps.js';
 import { FACTORY } from '../js/patches.js';
 import { REG } from '../js/apu.js';
@@ -213,6 +217,167 @@ function engineRun(mode, setup, samples) {
     v1 && v1.pp.name === 'WAVE BASS' && log.some((x) => x[2] === REG.NR34 && x[0] === 128), log);
   check('POLY lane 4, note D: the SNARE (noise) on another voice', v4 && v4.pp.name === 'SNARE' && v4 !== v1 &&
     log.some((x) => x[2] === REG.NR44 && x[0] === 128), log);
+}
+
+// ---------------------------------------------------------------- SONG: chains with patterns, the demo
+console.log('SONG');
+{
+  // 0.3's chain writer (CHAIN_VER 1 always), to show its frames still load
+  const pack03 = (c) => { const b = packChain(c); b[4] = 1; const k = [...b.subarray(4, 40)];
+    let x = 0xffffffff; for (const v of k) { x ^= v; for (let i = 0; i < 8; i++) x = x & 1 ? (x >>> 1) ^ 0xedb88320 : x >>> 1; }
+    x = (x ^ 0xffffffff) >>> 0; b[40] = x & 255; b[41] = (x >>> 8) & 255; b[42] = (x >>> 16) & 255; b[43] = x >>> 24; return b; };
+  const takes = { steps: [{ slot: 2, rep: 3 }, { slot: 0, rep: 1 }, { slot: 7, rep: 16 }], once: 0, quant: 1 };
+  check('a 0.3 chain frame (version 1) loads as take steps', same(unpackChain(pack03(takes)), takes), unpackChain(pack03(takes)));
+  check('a chain of takes is still written as version 1, byte for byte as 0.3 wrote it', same([...packChain(takes)], [...pack03(takes)]));
+  const mixed = { steps: [{ slot: 0, rep: 2 }, { slot: 8, rep: 1 }, { slot: 15, rep: 4 }, { slot: 16, rep: 1 }, { slot: 23, rep: 2 }], once: 1, quant: 0 };
+  const mb = packChain(mixed);
+  check('a chain with patterns (P1..P8 = 8..15, D1..D8 = 16..23) is version 2 and round trips', mb[4] === 2 && same(unpackChain(mb), mixed), unpackChain(mb));
+  check('slot names: T1 P1 D8', slotName(0) === 'T1' && slotName(8) === 'P1' && slotName(23) === 'D8' && slotKind(12) === K_PAT && slotKind(17) === K_DEMO);
+  const v1bad = Uint8Array.from(mb); v1bad[4] = 1;
+  const v3 = Uint8Array.from(mb); v3[4] = 3;
+  const big = { ...mixed, steps: [{ slot: 24, rep: 1 }] };
+  check('refused: a version 1 frame with a pattern step, a version 3 frame, a slot code past D8',
+    unpackChain(pack03(mixed)) === null && unpackChain(v1bad) === null && unpackChain(v3) === null && unpackChain(packChain(big)) === null);
+}
+// a chain's patterns in the engine: pattern to pattern, exact to the sample, tempo per pattern, no drift
+function patOf(len, bpm, swing, notes = []) {
+  const b = SQ.newPattern();
+  SQ.setLength(b, len); SQ.setTempo(b, bpm); SQ.setSwing(b, swing);
+  for (const [l, st, n] of notes) SQ.setStep(b, l, st, { note: n, vel: 100 });
+  return SQ.sealPattern(b);
+}
+{
+  const rate = 44100, num = rate * 15;
+  const P = [patOf(16, 120, 50), patOf(12, 97, 60), patOf(20, 120, 50), patOf(7, 300, 75)];
+  const chain = { steps: [{ slot: 8, rep: 2 }, { slot: 9, rep: 1 }, { slot: 10, rep: 1 }, { slot: 8, rep: 1 }, { slot: 11, rep: 3 }], once: 0, quant: 0 };
+  const res = chain.steps.map((st) => ({ kind: 'pat', bytes: P[st.slot - 8] }));
+  const s = new GBSynth(rate, { mode: 'authentic' });
+  const got = [];
+  s.onStep = (step, at) => got.push([step, at, s.clock]);
+  const L = new Float32Array(512), R = new Float32Array(512);
+  s.render(L, R, 100);
+  s.chainPlay({ chain, res, cur: 0, next: -1 });
+  const minutes = 20;
+  for (let n = 0; n < rate * 60 * minutes; n += 512) s.render(L, R, 512);
+  // the plan, worked out on its own: a run of passes at one tempo keeps one grid; a new tempo starts a new one
+  const want = [];
+  let base = 100, k = 0, bpm = 120, i = 0, pass = 0;
+  while (want.length < got.length) {
+    const b = res[i].bytes, len = SQ.patLength(b), t = SQ.patTempo(b), sw = SQ.patSwing(b);
+    if (t !== bpm) { base += Math.floor((k * num) / bpm); k = 0; bpm = t; }
+    const off = Math.floor((Math.floor(num / t) * (sw - 50)) / 50);
+    for (let j = 0; j < len; j++, k++) want.push([j, base + Math.floor((k * num) / t) + (j & 1 ? off : 0)]);
+    if (++pass >= chain.steps[i].rep) { pass = 0; i = (i + 1) % chain.steps.length; }
+  }
+  const bad = got.findIndex((g, x) => g[0] !== want[x][0] || g[1] !== want[x][1] || g[2] !== g[1]);
+  check(`${minutes} minutes of a 5-step pattern chain (16/120, 12/97 swing 60, 20/120, 7/300 swing 75): ` +
+    `${got.length} steps, each exactly where the plan puts it, fired at that very sample (no drift)`, bad < 0 && got.length > 10000,
+  bad < 0 ? got.length : [bad, got[bad], want[bad]]);
+}
+{
+  // takes and patterns in one chain: T1, P1, T2 x2, looping; the page's ChainPlayer, the engine as its host
+  const rate = 44100, num = rate * 15;
+  const P1 = patOf(16, 120, 50, [[0, 0, 72]]);
+  let now = 0;
+  const out = [], reports = [];
+  const recSink = { noteOn: (n) => out.push([now, true, n]), noteOff: (n) => out.push([now, false, n]), apply: () => {}, snapshot: () => null, restore: () => {} };
+  const r = new Recorder(recSink);
+  const s = new GBSynth(rate, { mode: 'authentic' });
+  s.setPatch(FACTORY[0]);
+  const host = { play: (cfg) => s.chainPlay(cfg), queue: (n) => s.chainQueue(n), jump: () => s.chainJump(), halt: () => s.chainHalt() };
+  const load = (code) => (code < 8 ? TAKES[code] || null : code === 8 ? { bytes: P1 } : null);
+  const cp = new ChainPlayer(r, load, { report: (c, v) => reports.push([now, c, v]), chirp: () => {}, restore: () => {} }, host);
+  s.onChain = (m) => cp.fromHost(m, now);
+  const steps = [];
+  s.onStep = (step, at) => steps.push([step, at]);
+  cp.chain = { steps: [{ slot: 0, rep: 1 }, { slot: 8, rep: 1 }, { slot: 1, rep: 2 }], once: 0, quant: 0 };
+  const L = new Float32Array(64), R = new Float32Array(64);
+  const script = { 1000: (t) => cp.start(t), 7000: (t) => cp.queue(0), 9500: (t) => cp.stop(t) };
+  for (now = 0; now < 10000; now++) {
+    r.run(now);
+    if (script[now]) script[now](now);
+    const n = Math.floor(((now + 1) * rate) / 1000) - s.clock;
+    if (n > 0) { s.render(L.length >= n ? L : new Float32Array(n), R.length >= n ? R : new Float32Array(n), n); }
+  }
+  const ons = out.filter((x) => x[1]);
+  check('T1 (1000 ms), then P1 from the very ms T1 ends (sample 88200), then T2 twice from the ms P1 ends (4000, 4500), round again',
+    same(ons.slice(0, 4), [[1000, true, 60], [4000, true, 64], [4500, true, 64], [5000, true, 60]]) &&
+    steps[0][1] === 88200 && steps[15][1] === 88200 + Math.floor((15 * num) / 120) && steps[16][1] === 264600, [ons.slice(0, 5), steps[0], steps[16]]);
+  check('... no take note while the pattern plays (2000..4000), all 16 of its steps in between, then the synth idle',
+    !out.some((x) => x[0] > 2000 && x[0] < 4000) && steps.filter((x) => x[1] >= 88200 && x[1] < 176400).length === 16 &&
+    !s.cc && !s.seq.playing, out.filter((x) => x[0] >= 1900 && x[0] <= 4100));
+  check('reports: step 2 (the pattern) at 2000, step 3 (the take, from the synth) at 4000',
+    reports.some((x) => same(x, [2000, 0x0d, 2])) && reports.some((x) => same(x, [4000, 0x0d, 3])), reports);
+  check('live NEXT while a pattern plays: queued T1 (step 1) plays at P1\'s end (8000), not T2',
+    ons.some((x) => same(x, [8000, true, 60])) && !ons.some((x) => same(x, [8000, true, 64])) && reports.some((x) => same(x, [7000, 0x08, 1])), ons.filter((x) => x[0] >= 7000));
+  check('STOP while... stopped: the chain says so (0C 0), nothing more plays', reports.some((x) => same(x, [9500, 0x0c, 0])) && !ons.some((x) => x[0] > 9500));
+}
+{
+  const s = new GBSynth(44100, { mode: 'authentic' });
+  const A = patOf(16, 120, 50, [[1, 0, 60]]), B = patOf(16, 90, 50, [[1, 0, 67]]);
+  const res = [{ kind: 'pat', bytes: A }, { kind: 'pat', bytes: B }];
+  const msgs = [], steps = [];
+  s.onChain = (m) => msgs.push([s.clock, m]);
+  s.onStep = (st, at) => steps.push([st, at]);
+  const L = new Float32Array(128), R = new Float32Array(128);
+  s.chainPlay({ chain: { steps: [{ slot: 8, rep: 4 }, { slot: 9, rep: 1 }], once: 0, quant: 0 }, res, cur: 0, next: -1 });
+  for (let n = 0; n < 30000; n += 128) s.render(L, R, 128);
+  s.chainQueue(1);
+  s.chainJump();
+  const at = s.clock;
+  for (let n = 0; n < 4000; n += 128) s.render(L, R, 128);
+  const after = steps.filter((x) => x[1] >= at);
+  check('jump now in a pattern: the queued step (B, 90 BPM) starts at once, from step 0',
+    after[0] && after[0][0] === 0 && after[0][1] === at && msgs.some((x) => x[1].type === 'report' && x[1].code === 0x09 && x[1].v === 2), [after[0], at]);
+}
+{
+  // the demo: the same bytes in C and JS, read-only, copied to a slot with the two-press confirm
+  const h = readFileSync(new URL('../firmware/src/gb1_demo.h', import.meta.url), 'utf8');
+  const arr = (name) => { const m = new RegExp(`${name}[^=]*=\\s*\\{([\\s\\S]*?)\\n\\};`).exec(h); return m ? [...m[1].replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/0x([0-9a-f]{2})/g)].map((x) => parseInt(x[1], 16)) : []; };
+  const cpats = arr('DEMO_PAT'), jpats = DEMO.DEMO_PATTERNS.flatMap((x) => [...SQ.fromHex(x)]);
+  check('the demo is the same bytes in firmware/src/gb1_demo.h and js/demo.js (8 patterns, the chain, the patch)',
+    cpats.length === 8 * 528 && same(cpats, jpats) && same(arr('DEMO_CHAIN'), [...SQ.fromHex(DEMO.DEMO_CHAIN)]) && same(arr('DEMO_PATCH'), [...SQ.fromHex(DEMO.DEMO_PATCH)]));
+  const pats = [0, 1, 2, 3, 4, 5, 6, 7].map(DEMO.demoPattern), c = DEMO.demoChain(), p = DEMO.demoPatch();
+  check('8 whole 64-step patterns at 150 BPM, a ONCE chain D1..D8, the KOROBEINIKI patch (round trips)',
+    pats.every((b) => SQ.checkPattern(b) === '' && SQ.patLength(b) === 64 && SQ.patTempo(b) === 150) &&
+    same(c, { steps: [16, 17, 18, 19, 20, 21, 22, 23].map((slot) => ({ slot, rep: 1 })), once: 1, quant: 0 }) &&
+    p.name === 'KOROBEINIKI' && same([...packPatch(p)], [...SQ.fromHex(DEMO.DEMO_PATCH)]));
+  check('every lane works in every pattern (notes on lanes 1 to 4), lane 1 uses ties and accents',
+    pats.every((b) => [0, 1, 2, 3].every((l) => Array.from({ length: 64 }, (_, k) => SQ.getStep(b, l, k)).some((x) => !x.rest))) &&
+    pats.every((b) => Array.from({ length: 64 }, (_, k) => SQ.getStep(b, 0, k)).some((x) => x.tie && !x.rest)) &&
+    pats.every((b) => Array.from({ length: 64 }, (_, k) => SQ.getStep(b, 0, k)).some((x) => x.accent)));
+  const d = DEMO.demoPattern(2); d[100] ^= 0xff; d[6] = 99;
+  check('demo slots are read-only: editing a loaded demo pattern leaves the demo as it was',
+    same([...DEMO.demoPattern(2)], [...SQ.fromHex(DEMO.DEMO_PATTERNS[2])]) && SQ.checkPattern(DEMO.demoPattern(2)) === '');
+  const kept = {};
+  const store = { has: (n) => !!kept[n], put: (n, b) => { kept[n] = JSON.stringify(SQ.patternToJSON(b)); } };
+  const cf = new Confirm(3000);
+  check('COPY DEMO TO SLOT: not to a demo slot (read-only)', DEMO.copyDemoToSlot(2, 9, store, cf, 0) === 'readonly' && DEMO.copyDemoToSlot(8, 1, store, cf, 0) === 'readonly');
+  const a = DEMO.copyDemoToSlot(2, 5, store, cf, 100);                 // an empty slot: at once
+  const b = DEMO.copyDemoToSlot(3, 5, store, cf, 1000);                // kept: asks
+  const was = kept[5];
+  const c2 = DEMO.copyDemoToSlot(3, 5, store, cf, 2500);               // again within 3 s: copies
+  const back = SQ.patternFromJSON(JSON.parse(kept[5]));
+  check('... to an empty slot at once; over a kept one it asks, and a second press within 3 s copies',
+    a === 'copied' && b === 'ask' && c2 === 'copied' && was !== kept[5],
+    [a, b, c2]);
+  check('... and the copy loads back byte for byte (D4 in slot 5), an editable pattern of its own',
+    c2 === 'copied' && same([...back], [...DEMO.demoPattern(3)]) && SQ.checkPattern(back) === '');
+  const lapsed = [DEMO.copyDemoToSlot(1, 5, store, cf, 10000), DEMO.copyDemoToSlot(1, 5, store, cf, 14000)];
+  check('... a second press after 3 s asks again', same(lapsed, ['ask', 'ask']), lapsed);
+}
+{
+  const s = new GBSynth(44100, { mode: 'authentic' });
+  const begins = [];
+  let end = -1;
+  s.onChain = (m) => { if (m.type === 'report' && m.code === 0x0d) begins.push([m.v, s.clock]); if (m.type === 'end') end = s.clock; if (m.type === 'patch') begins.push(['patch', m.patch.name]); };
+  const res = [0, 1, 2, 3, 4, 5, 6, 7].map((d) => ({ kind: 'pat', bytes: DEMO.demoPattern(d), patch: DEMO.demoPatch() }));
+  const L = new Float32Array(441), R = new Float32Array(441);
+  s.chainPlay({ chain: DEMO.demoChain(), res, cur: 0, next: -1 });
+  for (let n = 0; n < 44100 * 53; n += 441) s.render(L, R, 441);
+  check('the DEMO chain plays D2..D8 at exactly 64 x 4410 samples apart (150 BPM) and ends after D8 (51.2 s)',
+    same(begins.filter((x) => x[0] !== 'patch'), [2, 3, 4, 5, 6, 7, 8].map((v) => [v, (v - 1) * 64 * 4410])) && end === 8 * 64 * 4410 &&
+    begins[0][1] === 'KOROBEINIKI', [begins, end]);
 }
 
 // ---------------------------------------------------------------- CHIRPS

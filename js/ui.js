@@ -2,7 +2,8 @@
 import { normalizePatch, packPatch, unpackPatch, WAVE_PRESETS, CATEGORIES, TICK_HZ } from './engine.js';
 import { FACTORY } from './patches.js';
 import { Recorder, EV, ST, Confirm } from './recorder.js';
-import { ChainPlayer, defaultChain, packChain, unpackChain, RP, CHAIN_MAX } from './chain.js';
+import { ChainPlayer, defaultChain, packChain, unpackChain, RP, CHAIN_MAX, slotName, slotKind, K_TAKE, K_PAT } from './chain.js';
+import * as DEMO from './demo.js';
 import * as SQ from './sequencer.js';
 
 const $ = (id) => document.getElementById(id);
@@ -75,7 +76,8 @@ async function startAudio() {
   node = new AudioWorkletNode(ctx, 'gb1-processor', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   node.connect(ctx.destination);
   node.port.onmessage = (e) => {
-    if (e.data.type === 'seqStep') { onSeqStep(e.data.step); return; }
+    if (e.data.type === 'seqStep') { onSeqStep(e.data.step); followStep(e.data.step); return; }
+    if (e.data.type === 'chain') { chainFromSynth(e.data.m); return; }
     if (e.data.type !== 'viz') return;
     const d = e.data;
     if (window.gb1) window.gb1.lastViz = { meters: d.meters, voices: d.voices, peak: d.scope.reduce((m, x) => Math.max(m, Math.abs(x)), 0) };
@@ -702,22 +704,52 @@ document.querySelectorAll('#seqMode button').forEach((b) => b.addEventListener('
 // ------------------------------------------------------------------ CHAIN (js/chain.js)
 const usedSlots = () => Array.from({ length: 8 }, (_, i) => takeKept(i + 1));
 let chainCustom = false;                        // edited or loaded: else every kept take, in order
-const chainPlayer = new ChainPlayer(recorder, (s) => load('gb1.take.' + (s + 1), null), {
+const DEMO_PATCH = DEMO.demoPatch();
+const slotKept = (code) => {                    // a chain step's slot holds something
+  const k = slotKind(code), n = (code & 7) + 1;
+  return k === K_TAKE ? takeKept(n) : k === K_PAT ? !!load('gb1.pattern.' + n, null) : true;
+};
+function chainLoad(code) {                      // a take (its JSON), a pattern {bytes, lanes, patch}, or null
+  const k = slotKind(code), i = code & 7;
+  if (k === K_TAKE) return load('gb1.take.' + (i + 1), null);
+  let bytes, patch = null;
+  if (k === K_PAT) {
+    const j = load('gb1.pattern.' + (i + 1), null);
+    if (!j) return null;
+    try { bytes = SQ.patternFromJSON(j); } catch (e) { return null; }
+  } else { bytes = DEMO.demoPattern(i); patch = DEMO_PATCH; }
+  const list = bankList();
+  return { bytes, patch, lanes: [0, 1, 2].map((l) => { const s = SQ.laneSlot(bytes, l); return s === SQ.SLOT_PLAYING || !list[s] ? null : list[s].p; }) };
+}
+let chainRes = null;                            // the steps as last sent to the synth (the grid follows them)
+const chainHost = {
+  play: (cfg) => { chainRes = cfg.res; post({ type: 'lanePatches', drums: DRUMS }); post({ type: 'chainPlay', cfg }); },
+  queue: (next) => post({ type: 'chainQueue', next }),
+  jump: () => post({ type: 'chainJump' }),
+  halt: () => post({ type: 'chainHalt' }),
+};
+const chainPlayer = new ChainPlayer(recorder, chainLoad, {
   report: (code, v) => {
-    if (code === RP.CHAIN_SKIP) toast(`SLOT ${v} EMPTY: SKIPPED`);
-    if (code === RP.CHAIN_STATE && !v) { renderRecorder(); }
+    if (code === RP.CHAIN_SKIP) toast(`${slotName(v - 1)} EMPTY: SKIPPED`);
+    if (code === RP.CHAIN_STATE && !v) { renderRecorder(); renderFollow(); }
     renderChainStatus();
   },
   chirp: (n) => chirp(n),
   restore: (snap) => recorder.sink.restore(snap),
-});
+  patch: (p) => { state.patch = normalizePatch(clone(p)); state.dirty = true; refreshAll(); },
+}, chainHost);
+function chainFromSynth(m) {
+  chainPlayer.fromHost(m, nowMs());
+  recRun(); renderChainStatus();
+  if (m.type === 'end' || m.type === 'take') renderFollow();
+}
 const chainEdited = () => { chainCustom = true; renderChain(); };
 function renderChainStatus() {
   const c = chainPlayer, st = $('chainStatus');
   if (!c.playing) st.textContent = 'STOPPED: PLAY CHAIN';
   else {
     const s = c.chain.steps[c.cur];
-    st.innerHTML = `STEP ${c.cur + 1} &middot; TAKE ${s.slot + 1} &middot; PASS ${Math.min(c.pass + 1, s.rep)}/${s.rep}` +
+    st.innerHTML = `STEP ${c.cur + 1} &middot; ${slotName(s.slot)} &middot; PASS ${Math.min(c.pass + 1, s.rep)}/${s.rep}` +
       (c.next >= 0 ? ` <span class="next">NEXT: ${c.next + 1}</span>` : '');
   }
   $('chainPlay').classList.toggle('on', c.playing);
@@ -728,15 +760,20 @@ function renderChainStatus() {
   });
 }
 function renderChain() {
-  const c = chainPlayer.chain, list = $('chainList'), used = usedSlots();
+  const c = chainPlayer.chain, list = $('chainList');
+  const kept = Array.from({ length: 24 }, (_, k) => slotKept(k));
   list.innerHTML = '';
   c.steps.forEach((st, i) => {
     const li = document.createElement('li');
-    li.classList.toggle('empty', !used[st.slot]);
+    li.classList.toggle('empty', !kept[st.slot]);
     const n = document.createElement('span'); n.className = 'n'; n.textContent = String(i + 1);
-    const ls = document.createElement('label'); ls.innerHTML = '<span>TAKE</span>';
-    const sel = document.createElement('select'); sel.setAttribute('aria-label', `Step ${i + 1} take slot`);
-    for (let k = 0; k < 8; k++) { const o = document.createElement('option'); o.value = k; o.textContent = `${k + 1}${used[k] ? '' : ' (empty)'}`; sel.appendChild(o); }
+    const ls = document.createElement('label'); ls.innerHTML = '<span>SLOT</span>';
+    const sel = document.createElement('select'); sel.setAttribute('aria-label', `Step ${i + 1} slot: take, pattern or demo`);
+    [['TAKES', 0], ['PATTERNS', 8], ['DEMO (READ-ONLY)', 16]].forEach(([name, base]) => {
+      const g = document.createElement('optgroup'); g.label = name;
+      for (let k = base; k < base + 8; k++) { const o = document.createElement('option'); o.value = k; o.textContent = `${slotName(k)}${kept[k] ? '' : ' (empty)'}`; g.appendChild(o); }
+      sel.appendChild(g);
+    });
     sel.value = st.slot;
     sel.addEventListener('change', () => { st.slot = +sel.value; chainEdited(); });
     ls.appendChild(sel);
@@ -769,16 +806,46 @@ function renderChain() {
   $('chainBankBig').textContent = $('chainBank').value;
   renderChainStatus();
 }
+// the grid follows the pattern a chain plays (read-only), with its playhead
+let followAt = '';
+function renderFollow(step = -1) {
+  const box = $('chainFollow'), c = chainPlayer;
+  const on = c.playing && c.phase === 'pat' && chainRes && chainRes[c.cur] && chainRes[c.cur].bytes;
+  box.hidden = !on;
+  if (!on) { followAt = ''; return; }
+  const b = chainRes[c.cur].bytes, len = SQ.patLength(b), code = c.chain.steps[c.cur].slot;
+  const pg = step >= 0 ? Math.floor(step / 16) : 0, key = `${c.cur}:${pg}`;
+  if (key !== followAt) {
+    followAt = key;
+    const d = slotKind(code) === 2 ? code & 7 : -1;
+    $('followName').textContent = `${slotName(code)}${d >= 0 ? ': ' + DEMO.DEMO_WHAT[d] : ''}  PAGE ${pg + 1}/${Math.ceil(len / 16)}`;
+    $('followCopy').hidden = d < 0;
+    const g = $('chainGrid'); g.innerHTML = '';
+    for (let l = 0; l < 4; l++) {
+      const lab = document.createElement('div'); lab.className = 'lane-lbl'; lab.textContent = String(l + 1); g.appendChild(lab);
+      for (let i = 0; i < 16; i++) {
+        const s = pg * 16 + i, st = SQ.getStep(b, l, s), e = document.createElement('div');
+        e.className = 'cell' + (i % 4 === 0 ? ' beat' : '') + (s >= len ? ' off' : st.rest ? '' : st.tie ? ' tie' : st.accent ? ' acc' : ' note');
+        e.dataset.s = s;
+        e.textContent = st.rest || st.tie ? '' : noteName(st.note);
+        g.appendChild(e);
+      }
+    }
+  }
+  document.querySelectorAll('#chainGrid .cell').forEach((e) => e.classList.toggle('head', +e.dataset.s === step));
+}
+function followStep(step) { if (chainPlayer.playing && chainPlayer.phase === 'pat') renderFollow(step); }
 function chainPlayToggle() {
   const now = nowMs();
   if (!ctx) startAudio();
-  if (chainPlayer.playing) { chainPlayer.stop(now); toast('CHAIN STOPPED'); }
+  if (chainPlayer.playing) { chainPlayer.stop(now); toast('CHAIN STOPPED'); renderFollow(); }
   else {
+    if (sq.playing) { sq.playing = false; sq.head = -1; post({ type: 'seqPlay', on: false }); renderStep(); }
     if (recorder.unsaved && recorder.events.length && !confirmQ.ask('chain-play', 0, now)) {
       toast('TAKE NOT SAVED! PLAY AGAIN TO DROP IT'); chirp('TICK'); return;
     }
     if (!chainCustom) chainPlayer.chain = defaultChain(usedSlots());
-    if (chainPlayer.start(now)) toast(`CHAIN ${$('chainBank').value}: PLAY`);
+    if (chainPlayer.start(now)) toast($('chainBank').value === 'DEMO' ? 'DEMO SONG: PLAY' : `CHAIN ${$('chainBank').value}: PLAY`);
     else toast(recorder.state === ST.STOP ? 'NO TAKES TO CHAIN' : 'RECORDING: STOP IT FIRST');
   }
   recRun(); renderRecorder(); renderChain();
@@ -786,13 +853,13 @@ function chainPlayToggle() {
 $('chainPlay').addEventListener('click', chainPlayToggle);
 $('chainJump').addEventListener('click', () => {
   if (!chainPlayer.playing) { toast('PLAY THE CHAIN FIRST'); chirp('EMPTY'); return; }
-  chainPlayer.jumpNow(nowMs()); toast(`JUMP: STEP ${chainPlayer.cur + 1}`); renderChainStatus();
+  const i = chainPlayer.jumpNow(nowMs()); toast(`JUMP: STEP ${i + 1}`); renderChainStatus();
 });
 $('chainAdd').addEventListener('click', () => {
   const c = chainPlayer.chain;
   if (c.steps.length >= CHAIN_MAX) { toast('CHAIN FULL: 16 STEPS'); chirp('ERROR'); return; }
   const last = c.steps[c.steps.length - 1];
-  c.steps.push({ slot: (last.slot + 1) % 8, rep: 1 });
+  c.steps.push({ slot: (last.slot & ~7) | ((last.slot + 1) & 7), rep: 1 });   // the next slot of its kind
   toast(`STEP ${c.steps.length} ADDED`); chirp('SAVED'); chainEdited();
 });
 $('chainDefault').addEventListener('click', () => {
@@ -807,14 +874,21 @@ document.querySelectorAll('#chainQuant button').forEach((b) => b.addEventListene
 }));
 $('chainBank').addEventListener('change', () => { confirmQ.cancel(); $('chainBankBig').textContent = $('chainBank').value; toast(`CHAIN SLOT ${$('chainBank').value}`); });
 $('chainSave').addEventListener('click', () => {
+  if ($('chainBank').value === 'DEMO') { toast('DEMO SONG IS READ-ONLY: PICK 1-4'); chirp('ERROR'); return; }
   const n = +$('chainBank').value, key = 'gb1.chain.' + n;
   if (load(key, null) && !confirmQ.ask('chain-save', n, nowMs())) { toast(`OVERWRITE CHAIN ${n}? SAVE AGAIN`); chirp('TICK'); return; }
   try { localStorage.setItem(key, JSON.stringify(SQ.toHex(packChain(chainPlayer.chain)))); chainCustom = true; toast(`CHAIN ${n} SAVED`); chirp('SAVED'); }
   catch (e) { toast('SAVE FAILED'); chirp('ERROR'); }
 });
+function loadDemoChain() {
+  if (chainPlayer.playing) chainPlayer.stop(nowMs());
+  $('chainBank').value = 'DEMO';
+  chainPlayer.chain = DEMO.demoChain(); chainCustom = true; renderChain();
+}
 $('chainLoad').addEventListener('click', () => {
   const n = +$('chainBank').value, h = load('gb1.chain.' + n, null);
   confirmQ.cancel();
+  if ($('chainBank').value === 'DEMO') { loadDemoChain(); toast('DEMO SONG LOADED'); chirp('LOADED'); return; }
   if (chainPlayer.playing) chainPlayer.stop(nowMs());
   if (!h) { chainPlayer.chain = defaultChain(usedSlots()); chainCustom = false; toast(`CHAIN ${n} EMPTY: ALL TAKES`); chirp('EMPTY'); renderChain(); return; }
   let c = null;
@@ -823,6 +897,29 @@ $('chainLoad').addEventListener('click', () => {
   chainPlayer.chain = c; chainCustom = true; toast(`CHAIN ${n} LOADED`); chirp('LOADED'); renderChain();
 });
 setInterval(() => { if (chainPlayer.playing && seqMode === 'chain') renderChainStatus(); }, 200);
+// DEMO SONG: the demo chain (D1..D8, js/demo.js), loaded and played; again: stopped
+$('demoSong').addEventListener('click', async () => {
+  await startAudio();
+  if (chainPlayer.playing && $('chainBank').value === 'DEMO') { chainPlayToggle(); return; }
+  setSeqMode('chain', true);
+  loadDemoChain();
+  chainPlayToggle();
+});
+function copyDemo(d) {                          // COPY DEMO TO SLOT (asks first over a kept pattern)
+  const n = +$('demoTo').value;
+  const r = DEMO.copyDemoToSlot(d, n, {
+    has: (k) => !!load('gb1.pattern.' + k, null),
+    put: (k, b) => localStorage.setItem('gb1.pattern.' + k, JSON.stringify(SQ.patternToJSON(b))),
+  }, confirmQ, nowMs());
+  if (r === 'ask') { toast(`OVERWRITE PATTERN ${n}? COPY AGAIN`); chirp('TICK'); }
+  else if (r === 'copied') { toast(`D${d + 1} COPIED TO PATTERN ${n}`); chirp('SAVED'); renderChain(); }
+  else { toast('COPY FAILED'); chirp('ERROR'); }
+}
+$('demoCopy').addEventListener('click', () => copyDemo(+$('demoFrom').value));
+$('followCopy').addEventListener('click', () => {
+  const code = chainPlayer.chain.steps[chainPlayer.cur].slot;
+  if (slotKind(code) === 2) { $('demoFrom').value = String(code & 7); copyDemo(code & 7); }
+});
 
 // ------------------------------------------------------------------ STEP (js/sequencer.js; the worklet plays it)
 let pat = SQ.newPattern();
@@ -858,6 +955,7 @@ function stepTie() {
 }
 function stepPlayToggle() {
   if (!ctx) startAudio();
+  if (chainPlayer.playing && chainPlayer.phase === 'pat') { chainPlayer.stop(nowMs()); toast('CHAIN STOPPED'); renderFollow(); return; }
   sq.playing = !sq.playing;
   if (sq.playing) { pushLanePatches(); post({ type: 'pattern', bytes: [...SQ.sealPattern(pat)] }); }
   post({ type: 'seqPlay', on: sq.playing });
@@ -947,16 +1045,27 @@ $('length').addEventListener('input', (e) => { SQ.setLength(pat, +e.target.value
 {
   const sel = $('patSlot');
   for (let i = 1; i <= 8; i++) { const o = document.createElement('option'); o.value = String(i); o.textContent = String(i); sel.appendChild(o); }
+  for (let d = 1; d <= 8; d++) { const o = document.createElement('option'); o.value = 'D' + d; o.textContent = `D${d} (demo)`; sel.appendChild(o); }
+  for (let d = 0; d < 8; d++) { const o = document.createElement('option'); o.value = String(d); o.textContent = `D${d + 1}: ${DEMO.DEMO_WHAT[d]}`; $('demoFrom').appendChild(o); }
+  for (let i = 1; i <= 8; i++) { const o = document.createElement('option'); o.value = String(i); o.textContent = String(i); $('demoTo').appendChild(o); }
 }
 $('patSave').addEventListener('click', () => {
+  if ($('patSlot').value[0] === 'D') { toast(`DEMO ${$('patSlot').value} READ-ONLY: SAVE ON 1-8`); chirp('ERROR'); return; }
   const n = +$('patSlot').value, key = 'gb1.pattern.' + n;
   if (load(key, null) && !confirmQ.ask('pat-save', n, nowMs())) { toast(`OVERWRITE PATTERN ${n}? SAVE AGAIN`); chirp('TICK'); return; }
   try { localStorage.setItem(key, JSON.stringify(SQ.patternToJSON(pat))); toast(`PATTERN ${n} SAVED`); chirp('SAVED'); }
   catch (e) { toast('SAVE FAILED'); chirp('ERROR'); }
 });
 $('patLoad').addEventListener('click', () => {
-  const n = +$('patSlot').value, j = load('gb1.pattern.' + n, null);
   confirmQ.cancel();
+  if ($('patSlot').value[0] === 'D') {          // a demo pattern: a copy to look at, play and edit; the demo patch plays
+    const d = +$('patSlot').value.slice(1) - 1;
+    pat = DEMO.demoPattern(d); sq.cursor = 0;
+    state.patch = normalizePatch(clone(DEMO_PATCH)); state.dirty = true; post({ type: 'patch', patch: state.patch }); refreshAll();
+    toast(`DEMO D${d + 1} LOADED (READ-ONLY)`); chirp('LOADED'); patChanged(); pushLanePatches();
+    return;
+  }
+  const n = +$('patSlot').value, j = load('gb1.pattern.' + n, null);
   if (!j) { pat = SQ.newPattern(); sq.cursor = 0; toast(`SLOT ${n} EMPTY: NEW`); chirp('EMPTY'); patChanged(); return; }
   try { pat = SQ.patternFromJSON(j); sq.cursor = 0; toast(`PATTERN ${n} LOADED`); chirp('LOADED'); patChanged(); pushLanePatches(); }
   catch (e) { toast(`PATTERN ${n} DAMAGED`); chirp('ERROR'); }
@@ -986,7 +1095,7 @@ $('chirps').addEventListener('change', (e) => { state.chirps = e.target.checked;
 const REPORT_TEXT = {
   [RP.CHAIN_QUEUE]: (v) => (v ? `CHAIN NEXT: ${v}` : 'CHAIN NEXT: IN ORDER'), [RP.CHAIN_JUMP]: (v) => `CHAIN JUMP: STEP ${v}`,
   [RP.CHAIN_STATE]: (v) => (v ? 'CHAIN PLAYING' : 'CHAIN STOPPED'), [RP.CHAIN_STEP]: (v) => `CHAIN STEP ${v}`,
-  [RP.CHAIN_SKIP]: (v) => `CHAIN: SLOT ${v} EMPTY, SKIPPED`, [RP.CHAIN_SAVED]: (v) => `CHAIN ${v} SAVED`,
+  [RP.CHAIN_SKIP]: (v) => `CHAIN: ${slotName(v - 1)} EMPTY, SKIPPED`, [RP.CHAIN_SAVED]: (v) => `CHAIN ${v} SAVED`,
   [RP.CHAIN_LOADED]: (v) => `CHAIN ${v} LOADED`, [RP.CHAIN_EMPTY]: (v) => `CHAIN ${v} EMPTY`, [RP.CHAIN_ASK_SAVE]: (v) => `OVERWRITE CHAIN ${v}?`,
   [RP.CHAIN_ERROR]: (v) => `CHAIN ${v}: ERROR`, [RP.TAKE_SAVED]: (v) => `TAKE ${v} SAVED`, [RP.TAKE_LOADED]: (v) => `TAKE ${v} LOADED`,
   [RP.TAKE_EMPTY]: (v) => (v ? `SLOT ${v} EMPTY` : 'NO TAKE TO SAVE'), [RP.TAKE_ASK_SAVE]: (v) => (v ? `OVERWRITE TAKE ${v}?` : 'TAKE NOT SAVED?'),
@@ -1108,6 +1217,6 @@ window.gb1 = {
   recorder,
   midi: (...data) => onMidi({ data: Uint8Array.from(data) }),   // a MIDI message as if from a port (tests)
   patch: () => clone(state.patch),
-  chain: chainPlayer, seq: () => ({ mode: seqMode, ...sq, pattern: SQ.patternToJSON(pat) }), setSeqMode: (m) => setSeqMode(m, false),
+  chain: chainPlayer, demoSong: () => $('demoSong').click(), seq: () => ({ mode: seqMode, ...sq, pattern: SQ.patternToJSON(pat) }), setSeqMode: (m) => setSeqMode(m, false),
   lastToast: null, chirps: [], fm1Reports: [],
 };

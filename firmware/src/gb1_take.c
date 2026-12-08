@@ -365,6 +365,7 @@ static void tk_run(void)                        /* the main loop, each time roun
 {
     uint32_t now = fm1_ms, pos;
     if (tk.state != TS_PLAY && tk.state != TS_DUB) return;
+    if ((int32_t)(now - tk.pass) < 0) return;   /* (a chain's take, due when its pattern ends: not yet) */
     for (;;) {
         pos = now - tk.pass;
         while (tk.ip < tk.n && tk_ev[tk.ip].t <= pos) { tk_apply(&tk_ev[tk.ip]); tk.ip++; }
